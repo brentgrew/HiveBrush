@@ -556,7 +556,8 @@ export function applyWarpFieldStep(
             ddx = rx * f * str * 0.14;
             ddy = ry * f * str * 0.14;
           } else if (mode === 'twirl-cw' || mode === 'twirl-ccw') {
-            const sign = mode === 'twirl-cw' ? 1 : -1;
+            // Backward-mapping: negate angle so pixels visually rotate CW for 'twirl-cw' and CCW for 'twirl-ccw'
+            const sign = mode === 'twirl-cw' ? -1 : 1;
             const ang = sign * f * str * 0.22;
             const cos = Math.cos(ang);
             const sin = Math.sin(ang);
@@ -607,11 +608,11 @@ export function applyWarpFieldStep(
   if (dirtyX1 < dirtyX0 || dirtyY1 < dirtyY0) return;
   field.hasDeformation = true;
 
-  // Render ONLY the dirty bounding box back from the razor-sharp baseImageData with bilinear sampling!
+  // Render ONLY deformed pixels inside the dirty bounding box so pixels outside the brush circle are never overwritten
   const ctx = canvas.getContext('2d')!;
   const rw = dirtyX1 - dirtyX0 + 1;
   const rh = dirtyY1 - dirtyY0 + 1;
-  const outImg = ctx.createImageData(rw, rh);
+  const outImg = ctx.getImageData(dirtyX0, dirtyY0, rw, rh);
   const od = outImg.data;
   const bgRgb = hexToRgb(bgColorHex);
 
@@ -621,12 +622,15 @@ export function applyWarpFieldStep(
     for (let px = 0; px < rw; px++) {
       const wx = dirtyX0 + px;
       const idx = rowOff + wx;
+      const dxVal = fieldDx[idx];
+      const dyVal = fieldDy[idx];
+      if (dxVal === 0 && dyVal === 0 && settings.warpMode !== 'unwarp') continue;
       const [rVal, gVal, bVal, aVal] = sampleBilinearRGBA(
         baseData,
         w,
         h,
-        wx + fieldDx[idx],
-        wy + fieldDy[idx],
+        wx + dxVal,
+        wy + dyVal,
         settings.warpEdgeMode,
         bgRgb
       );
@@ -946,12 +950,16 @@ export function paintAiMaskSegment(
   x1: number,
   y1: number,
   brushSize: number,
-  erase: boolean
+  erase: boolean,
+  opacityPct = 100,
+  baseMask?: Uint8Array | null,
+  strokeVisited?: Uint8Array | null
 ): void {
   const r = Math.max(2, brushSize / 2);
   const dist = Math.hypot(x1 - x0, y1 - y0);
   const steps = Math.max(1, Math.ceil(dist / Math.max(1, r * 0.35)));
   const rSq = r * r;
+  const deltaVal = Math.max(1, Math.min(255, Math.round((opacityPct / 100) * 255)));
 
   for (let s = 0; s <= steps; s++) {
     const t = s / steps;
@@ -967,7 +975,17 @@ export function paintAiMaskSegment(
       for (let x = minX; x <= maxX; x++) {
         const dx = x - cx;
         if (dx * dx + dy * dy <= rSq) {
-          mask[row + x] = erase ? 0 : 255;
+          const idx = row + x;
+          if (erase) {
+            mask[idx] = 0;
+          } else if (baseMask && strokeVisited) {
+            if (!strokeVisited[idx]) {
+              strokeVisited[idx] = 1;
+              mask[idx] = Math.min(255, baseMask[idx] + deltaVal);
+            }
+          } else {
+            mask[idx] = Math.min(255, mask[idx] + deltaVal);
+          }
         }
       }
     }

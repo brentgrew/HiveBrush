@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AiProviderId,
   EditorDocument,
+  getAiProviderConfig,
+  getSwarmAssetFolder,
   SwarmAssetInfo,
+  SwarmExtraFolder,
   ToolSettings,
 } from '../../types/editor';
 import { listSwarmAssets } from '../../services/swarmService';
@@ -425,6 +429,11 @@ export const SwarmSettingsModal: React.FC<{
   swarmUrl: string;
   swarmToken: string;
   swarmModel: string;
+  initialModels: SwarmAssetInfo[];
+  initialLoras: SwarmAssetInfo[];
+  initialExcludedModels: string[];
+  initialExcludedLoraFolders: string[];
+  initialExtraFolders: SwarmExtraFolder[];
   onSave: (payload: {
     swarmUrl: string;
     swarmToken: string;
@@ -432,18 +441,90 @@ export const SwarmSettingsModal: React.FC<{
     swarmModels?: SwarmAssetInfo[];
     swarmLoras?: SwarmAssetInfo[];
     swarmVersion?: string;
+    excludedModels: string[];
+    excludedLoraFolders: string[];
+    extraFolders: SwarmExtraFolder[];
   }) => void;
   onClose: () => void;
-}> = ({ swarmUrl, swarmToken, swarmModel, onSave, onClose }) => {
+}> = ({
+  swarmUrl,
+  swarmToken,
+  swarmModel,
+  initialModels,
+  initialLoras,
+  initialExcludedModels,
+  initialExcludedLoraFolders,
+  initialExtraFolders,
+  onSave,
+  onClose,
+}) => {
   const [swarmUrlInput, setSwarmUrlInput] = useState(swarmUrl || 'http://localhost:7801');
   const [swarmTokenInput, setSwarmTokenInput] = useState(swarmToken);
   const [showSwarmToken, setShowSwarmToken] = useState(false);
   const [swarmModelInput, setSwarmModelInput] = useState(swarmModel);
   const [testingSwarm, setTestingSwarm] = useState(false);
   const [swarmStatusMsg, setSwarmStatusMsg] = useState<string | null>(null);
-  const [swarmScannedModels, setSwarmScannedModels] = useState<SwarmAssetInfo[]>([]);
-  const [swarmScannedLoras, setSwarmScannedLoras] = useState<SwarmAssetInfo[]>([]);
+  const [swarmScannedModels, setSwarmScannedModels] = useState<SwarmAssetInfo[]>(initialModels);
+  const [swarmScannedLoras, setSwarmScannedLoras] = useState<SwarmAssetInfo[]>(initialLoras);
   const [swarmVersion, setSwarmVersion] = useState('');
+
+  const [excludedModels, setExcludedModels] = useState<Set<string>>(() => new Set(initialExcludedModels));
+  const [excludedLoraFolders, setExcludedLoraFolders] = useState<Set<string>>(
+    () => new Set(initialExcludedLoraFolders)
+  );
+  const [extraFolders, setExtraFolders] = useState<SwarmExtraFolder[]>(initialExtraFolders);
+  const [manualFolderPath, setManualFolderPath] = useState('');
+  const [manualFolderType, setManualFolderType] = useState<'models' | 'loras'>('loras');
+
+  const loraFolders = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const l of swarmScannedLoras) {
+      const folder = getSwarmAssetFolder(l.name);
+      counts.set(folder, (counts.get(folder) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [swarmScannedLoras]);
+
+  const toggleModelIncluded = (modelName: string) => {
+    setExcludedModels((prev) => {
+      const next = new Set(prev);
+      if (next.has(modelName)) next.delete(modelName);
+      else next.add(modelName);
+      return next;
+    });
+  };
+
+  const toggleLoraFolderIncluded = (folder: string) => {
+    setExcludedLoraFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+  };
+
+  const handleBrowseExtraFolder = async (type: 'models' | 'loras') => {
+    const picked = await window.hivebrushAPI?.selectFolderDialog?.(
+      type === 'models' ? 'Select Extra Models Folder' : 'Select Extra LoRAs Folder'
+    );
+    if (!picked) return;
+    setExtraFolders((prev) => {
+      if (prev.some((f) => f.path.toLowerCase() === picked.toLowerCase() && f.type === type)) return prev;
+      return [...prev, { path: picked, type, enabled: true }];
+    });
+  };
+
+  const handleAddManualFolder = () => {
+    const trimmed = manualFolderPath.trim();
+    if (!trimmed) return;
+    setExtraFolders((prev) => {
+      if (prev.some((f) => f.path.toLowerCase() === trimmed.toLowerCase() && f.type === manualFolderType)) {
+        return prev;
+      }
+      return [...prev, { path: trimmed, type: manualFolderType, enabled: true }];
+    });
+    setManualFolderPath('');
+  };
 
   const handleTestSwarm = async () => {
     setTestingSwarm(true);
@@ -467,9 +548,16 @@ export const SwarmSettingsModal: React.FC<{
     }
   };
 
+  const includedModelCount = swarmScannedModels.filter((m) => !excludedModels.has(m.name)).length;
+  const includedLoraFolderCount = loraFolders.filter(([f]) => !excludedLoraFolders.has(f)).length;
+
   return (
     <div className="psp-modal-backdrop" onMouseDown={onClose}>
-      <div className="psp-modal-window" style={{ width: 520 }} onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="psp-modal-window"
+        style={{ width: 640, maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div
           className="psp-modal-titlebar"
           style={{
@@ -481,12 +569,14 @@ export const SwarmSettingsModal: React.FC<{
           <button type="button" className="psp-win-btn close" onClick={onClose}>✕</button>
         </div>
 
-        <div className="psp-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+        <div
+          className="psp-modal-body"
+          style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', flex: 1 }}
+        >
           <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
             Connect to your running <strong>SwarmUI</strong> instance over its native HTTP API (default{' '}
-            <code>http://localhost:7801</code>) to inpaint, img2img, and outpaint using your local checkpoints and
-            multiple LoRAs with custom weights. HiveBrush communicates strictly via SwarmUI&apos;s API and never
-            modifies your SwarmUI folder.
+            <code>http://localhost:7801</code>). Check/uncheck models and LoRA folders below to control what appears in
+            the <strong>Models &amp; LoRAs</strong> window.
           </div>
 
           <fieldset className="psp-fieldset">
@@ -536,35 +626,296 @@ export const SwarmSettingsModal: React.FC<{
             </div>
           </fieldset>
 
-          {swarmScannedModels.length > 0 && (
-            <fieldset className="psp-fieldset">
-              <legend>
-                Discovered Models ({swarmScannedModels.length}) &amp; LoRAs ({swarmScannedLoras.length})
-              </legend>
-              <div className="psp-inset" style={{ maxHeight: 120, overflowY: 'auto', background: 'var(--bg-list)' }}>
-                {swarmScannedModels.map((m) => (
-                  <div
-                    key={m.name}
-                    onClick={() => setSwarmModelInput(m.name)}
-                    style={{
-                      padding: '2px 6px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      background: swarmModelInput === m.name ? 'var(--accent)' : 'transparent',
-                      color: swarmModelInput === m.name ? 'var(--accent-text)' : 'var(--text-main)',
-                    }}
-                  >
-                    <span style={{ fontFamily: 'monospace', fontSize: 10 }}>
-                      {m.loaded ? '★ ' : ''}
-                      {m.name}
-                    </span>
-                    <span style={{ fontSize: 9.5, opacity: 0.8 }}>{m.compatClass || m.architecture}</span>
-                  </div>
-                ))}
+          {/* Discovered Models with Include/Exclude Checkboxes */}
+          <fieldset className="psp-fieldset">
+            <legend>
+              Models ({includedModelCount}/{swarmScannedModels.length} visible)
+            </legend>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                Checked models are shown in the Models &amp; LoRAs window:
+              </span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ padding: '1px 6px', fontSize: 9.5 }}
+                  onClick={() => setExcludedModels(new Set())}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ padding: '1px 6px', fontSize: 9.5 }}
+                  onClick={() => setExcludedModels(new Set(swarmScannedModels.map((m) => m.name)))}
+                >
+                  None
+                </button>
               </div>
-            </fieldset>
-          )}
+            </div>
+            <div className="psp-inset" style={{ maxHeight: 125, overflowY: 'auto', background: 'var(--bg-list)' }}>
+              {swarmScannedModels.length === 0 ? (
+                <div style={{ padding: 6, fontSize: 10, color: 'var(--text-muted)' }}>
+                  Click &quot;Test Connection &amp; Scan Models / LoRAs&quot; to list models.
+                </div>
+              ) : (
+                swarmScannedModels.map((m) => {
+                  const included = !excludedModels.has(m.name);
+                  return (
+                    <div
+                      key={m.name}
+                      style={{
+                        padding: '2px 6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        background: swarmModelInput === m.name ? 'var(--accent)' : 'transparent',
+                        color: swarmModelInput === m.name ? 'var(--accent-text)' : 'var(--text-main)',
+                        opacity: included ? 1 : 0.55,
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          cursor: 'pointer',
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={included}
+                          onChange={() => toggleModelIncluded(m.name)}
+                        />
+                        <span
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setSwarmModelInput(m.name);
+                          }}
+                          style={{
+                            fontFamily: 'monospace',
+                            fontSize: 10,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={m.name}
+                        >
+                          {m.loaded ? '★ ' : ''}
+                          {m.name}
+                        </span>
+                      </label>
+                      <span style={{ fontSize: 9.5, opacity: 0.8, flexShrink: 0 }}>
+                        {m.compatClass || m.architecture}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </fieldset>
+
+          {/* Discovered LoRA Folders with Include/Exclude Checkboxes */}
+          <fieldset className="psp-fieldset">
+            <legend>
+              LoRA Folders ({includedLoraFolderCount}/{loraFolders.length} visible — {swarmScannedLoras.length} LoRAs)
+            </legend>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                Checked LoRA folders are shown in the Models &amp; LoRAs window:
+              </span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ padding: '1px 6px', fontSize: 9.5 }}
+                  onClick={() => setExcludedLoraFolders(new Set())}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ padding: '1px 6px', fontSize: 9.5 }}
+                  onClick={() => setExcludedLoraFolders(new Set(loraFolders.map(([f]) => f)))}
+                >
+                  None
+                </button>
+              </div>
+            </div>
+            <div className="psp-inset" style={{ maxHeight: 110, overflowY: 'auto', background: 'var(--bg-list)' }}>
+              {loraFolders.length === 0 ? (
+                <div style={{ padding: 6, fontSize: 10, color: 'var(--text-muted)' }}>
+                  No LoRA folders scanned yet.
+                </div>
+              ) : (
+                loraFolders.map(([folder, count]) => {
+                  const included = !excludedLoraFolders.has(folder);
+                  return (
+                    <label
+                      key={folder}
+                      style={{
+                        padding: '2px 6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        cursor: 'pointer',
+                        opacity: included ? 1 : 0.55,
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={included}
+                          onChange={() => toggleLoraFolderIncluded(folder)}
+                        />
+                        <span
+                          style={{
+                            fontFamily: 'monospace',
+                            fontSize: 10,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={folder}
+                        >
+                          {folder}
+                        </span>
+                      </span>
+                      <span style={{ fontSize: 9.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                        {count} LoRA{count === 1 ? '' : 's'}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </fieldset>
+
+          {/* Extra Folders from Other Locations */}
+          <fieldset className="psp-fieldset">
+            <legend>Additional Folders (Other Locations)</legend>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ fontSize: 10, padding: '2px 7px' }}
+                  onClick={() => handleBrowseExtraFolder('models')}
+                >
+                  + Browse Model Folder...
+                </button>
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ fontSize: 10, padding: '2px 7px' }}
+                  onClick={() => handleBrowseExtraFolder('loras')}
+                >
+                  + Browse LoRA Folder...
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                <select
+                  className="psp-select"
+                  value={manualFolderType}
+                  onChange={(e) => setManualFolderType(e.target.value as 'models' | 'loras')}
+                  style={{ fontSize: 10, width: 76 }}
+                >
+                  <option value="models">Models</option>
+                  <option value="loras">LoRAs</option>
+                </select>
+                <input
+                  type="text"
+                  className="psp-input"
+                  placeholder="Or paste folder path (e.g. D:\AI\LoRAs)..."
+                  value={manualFolderPath}
+                  onChange={(e) => setManualFolderPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddManualFolder();
+                    }
+                  }}
+                  style={{ flex: 1, fontFamily: 'monospace', fontSize: 10 }}
+                />
+                <button
+                  type="button"
+                  className="psp-btn"
+                  style={{ fontSize: 10, padding: '2px 7px' }}
+                  onClick={handleAddManualFolder}
+                >
+                  Add
+                </button>
+              </div>
+              {extraFolders.length > 0 && (
+                <div className="psp-inset" style={{ maxHeight: 80, overflowY: 'auto', background: 'var(--bg-list)' }}>
+                  {extraFolders.map((f, idx) => (
+                    <div
+                      key={`${f.type}:${f.path}`}
+                      style={{
+                        padding: '2px 6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        opacity: f.enabled ? 1 : 0.55,
+                      }}
+                    >
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={f.enabled}
+                          onChange={() =>
+                            setExtraFolders((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, enabled: !item.enabled } : item))
+                            )
+                          }
+                        />
+                        <span
+                          style={{
+                            fontSize: 9,
+                            padding: '0 4px',
+                            borderRadius: 2,
+                            background: f.type === 'models' ? '#4b1a8a' : '#2563eb',
+                            color: '#fff',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {f.type === 'models' ? 'Model' : 'LoRA'}
+                        </span>
+                        <span
+                          style={{
+                            fontFamily: 'monospace',
+                            fontSize: 10,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={f.path}
+                        >
+                          {f.path}
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        className="psp-btn"
+                        style={{ padding: '0 4px', fontSize: 9.5 }}
+                        title="Remove folder"
+                        onClick={() => setExtraFolders((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </fieldset>
         </div>
 
         <div className="psp-modal-footer">
@@ -580,10 +931,213 @@ export const SwarmSettingsModal: React.FC<{
                 swarmModels: swarmScannedModels.length > 0 ? swarmScannedModels : undefined,
                 swarmLoras: swarmScannedLoras.length > 0 ? swarmScannedLoras : undefined,
                 swarmVersion: swarmVersion || undefined,
+                excludedModels: Array.from(excludedModels),
+                excludedLoraFolders: Array.from(excludedLoraFolders),
+                extraFolders,
               })
             }
           >
             Save SwarmUI Settings
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// =========================================================================
+// PER-PROVIDER AI SETTINGS MODAL (Gemini, OpenAI, Grok, Stability, FLUX, ComfyUI)
+// =========================================================================
+export const AiProviderSettingsModal: React.FC<{
+  providerId: AiProviderId;
+  onSave: (payload: { providerId: AiProviderId; apiKey: string; baseUrl: string; defaultModel: string }) => void;
+  onClose: () => void;
+}> = ({ providerId, onSave, onClose }) => {
+  const cfg = getAiProviderConfig(providerId);
+  const storageKey = `hivebrush_ai_provider_settings_${providerId}`;
+  const initial = useMemo(() => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) return JSON.parse(raw) as { apiKey?: string; baseUrl?: string; defaultModel?: string };
+    } catch {
+      // ignore
+    }
+    return {};
+  }, [storageKey]);
+
+  const [apiKey, setApiKey] = useState(initial.apiKey || '');
+  const [showKey, setShowKey] = useState(false);
+  const [baseUrl, setBaseUrl] = useState(
+    initial.baseUrl || (providerId === 'comfyui' ? 'http://127.0.0.1:8188' : '')
+  );
+  const [defaultModel, setDefaultModel] = useState(
+    initial.defaultModel || localStorage.getItem(`hivebrush_ai_model_${providerId}`) || cfg.defaultModel
+  );
+  const [modelsDir, setModelsDir] = useState(
+    (initial as { modelsDir?: string }).modelsDir || ''
+  );
+  const [lorasDir, setLorasDir] = useState(
+    (initial as { lorasDir?: string }).lorasDir || ''
+  );
+
+  return (
+    <div className="psp-modal-backdrop" onMouseDown={onClose}>
+      <div className="psp-modal-window" style={{ width: 480 }} onMouseDown={(e) => e.stopPropagation()}>
+        <div
+          className="psp-modal-titlebar"
+          style={{
+            background: `linear-gradient(90deg, ${cfg.gradStart}, ${cfg.gradEnd})`,
+            color: '#fff',
+          }}
+        >
+          <span>{cfg.label} Settings</span>
+          <button type="button" className="psp-win-btn close" onClick={onClose}>✕</button>
+        </div>
+
+        <div className="psp-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+            Configure connection and credentials for <strong>{cfg.label}</strong>. Settings are stored separately for
+            each AI provider.
+          </div>
+
+          <fieldset className="psp-fieldset">
+            <legend>{cfg.isLocal ? 'Local Server Connection' : 'API Credentials'}</legend>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {cfg.isLocal ? (
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr', alignItems: 'center', gap: 6 }}>
+                  <span>Server URL:</span>
+                  <input
+                    type="text"
+                    className="psp-input"
+                    placeholder="http://127.0.0.1:8188"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    style={{ fontFamily: 'monospace' }}
+                  />
+                </label>
+              ) : (
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr auto', alignItems: 'center', gap: 6 }}>
+                  <span>API Key:</span>
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    className="psp-input"
+                    placeholder={cfg.apiKeyPlaceholder || 'Enter API key...'}
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    style={{ fontFamily: 'monospace' }}
+                  />
+                  <button type="button" className="psp-btn" onClick={() => setShowKey((s) => !s)}>
+                    {showKey ? 'Hide' : 'Show'}
+                  </button>
+                </label>
+              )}
+
+              {cfg.models.length > 0 && (
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr', alignItems: 'center', gap: 6 }}>
+                  <span>Default Model:</span>
+                  <select
+                    className="psp-select"
+                    value={defaultModel}
+                    onChange={(e) => setDefaultModel(e.target.value)}
+                  >
+                    {cfg.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {!cfg.isLocal && (
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr', alignItems: 'center', gap: 6 }}>
+                  <span>Base URL (opt):</span>
+                  <input
+                    type="text"
+                    className="psp-input"
+                    placeholder="Leave blank for official API endpoint"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    style={{ fontFamily: 'monospace' }}
+                  />
+                </label>
+              )}
+            </div>
+          </fieldset>
+
+          {providerId === 'comfyui' && (
+            <fieldset className="psp-fieldset">
+              <legend>ComfyUI Models &amp; LoRAs Folders</legend>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr auto', alignItems: 'center', gap: 6 }}>
+                  <span>Models Folder:</span>
+                  <input
+                    type="text"
+                    className="psp-input"
+                    placeholder="e.g. C:\ComfyUI\models\checkpoints"
+                    value={modelsDir}
+                    onChange={(e) => setModelsDir(e.target.value)}
+                    style={{ fontFamily: 'monospace', fontSize: 10 }}
+                  />
+                  <button
+                    type="button"
+                    className="psp-btn"
+                    onClick={async () => {
+                      const picked = await window.hivebrushAPI?.selectFolderDialog?.('Select ComfyUI Models Folder');
+                      if (picked) setModelsDir(picked);
+                    }}
+                  >
+                    Browse...
+                  </button>
+                </label>
+                <label style={{ display: 'grid', gridTemplateColumns: '110px 1fr auto', alignItems: 'center', gap: 6 }}>
+                  <span>LoRAs Folder:</span>
+                  <input
+                    type="text"
+                    className="psp-input"
+                    placeholder="e.g. C:\ComfyUI\models\loras"
+                    value={lorasDir}
+                    onChange={(e) => setLorasDir(e.target.value)}
+                    style={{ fontFamily: 'monospace', fontSize: 10 }}
+                  />
+                  <button
+                    type="button"
+                    className="psp-btn"
+                    onClick={async () => {
+                      const picked = await window.hivebrushAPI?.selectFolderDialog?.('Select ComfyUI LoRAs Folder');
+                      if (picked) setLorasDir(picked);
+                    }}
+                  >
+                    Browse...
+                  </button>
+                </label>
+              </div>
+            </fieldset>
+          )}
+        </div>
+
+        <div className="psp-modal-footer">
+          <button type="button" className="psp-btn" onClick={onClose}>Cancel</button>
+          <button
+            type="button"
+            className="psp-btn psp-btn-primary"
+            style={{ background: cfg.gradMid, color: '#fff' }}
+            onClick={() => {
+              const payload = {
+                providerId,
+                apiKey: apiKey.trim(),
+                baseUrl: baseUrl.trim(),
+                defaultModel,
+                ...(providerId === 'comfyui' ? { modelsDir: modelsDir.trim(), lorasDir: lorasDir.trim() } : {}),
+              };
+              localStorage.setItem(storageKey, JSON.stringify(payload));
+              if (defaultModel) {
+                localStorage.setItem(`hivebrush_ai_model_${providerId}`, defaultModel);
+              }
+              onSave(payload);
+            }}
+          >
+            Save {cfg.shortLabel} Settings
           </button>
         </div>
       </div>

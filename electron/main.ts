@@ -1,9 +1,15 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage, nativeImage, Menu } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, nativeImage, Menu, screen } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs/promises';
 
 let mainWindow: BrowserWindow | null = null;
 let forceClosingWindow = false;
+
+export interface SwarmExtraFolder {
+  path: string;
+  type: 'models' | 'loras';
+  enabled: boolean;
+}
 
 interface StoredSettings {
   theme: string;
@@ -11,12 +17,22 @@ interface StoredSettings {
   swarmTokenEncrypted?: string;
   swarmTokenPlain?: string;
   swarmModel: string;
+  swarmExcludedModels?: string[];
+  swarmExcludedLoraFolders?: string[];
+  swarmExtraFolders?: SwarmExtraFolder[];
   showRulers: boolean;
   showGrid: boolean;
   gridSize: number;
   windowMode: 'tabbed' | 'mdi';
   recentFiles: string[];
   hasLaunchedBefore?: boolean;
+  windowBounds?: {
+    x?: number;
+    y?: number;
+    width: number;
+    height: number;
+    isMaximized?: boolean;
+  };
 }
 
 const DEFAULT_SETTINGS: StoredSettings = {
@@ -77,11 +93,32 @@ function decryptSwarmToken(settings: StoredSettings): string {
   return decryptSecret(settings.swarmTokenEncrypted, settings.swarmTokenPlain, process.env.SWARM_TOKEN || '');
 }
 
-function createWindow(): void {
+async function createWindow(): Promise<void> {
   const iconPath = path.join(__dirname, '../assets/hivebrush.ico');
+  const saved = await readSettingsFile();
+  const wb = saved.windowBounds;
+  let winWidth = Math.max(1024, Math.min(3840, Number(wb?.width) || 1480));
+  let winHeight = Math.max(680, Math.min(2160, Number(wb?.height) || 920));
+  let winX = typeof wb?.x === 'number' && Number.isFinite(wb.x) ? wb.x : undefined;
+  let winY = typeof wb?.y === 'number' && Number.isFinite(wb.y) ? wb.y : undefined;
+
+  // Ensure saved window position is still visible on a connected display
+  if (winX !== undefined && winY !== undefined) {
+    const displays = screen.getAllDisplays();
+    const visibleOnAny = displays.some((d) => {
+      const b = d.workArea;
+      return winX! + 120 > b.x && winX! < b.x + b.width - 80 && winY! + 80 > b.y && winY! < b.y + b.height - 60;
+    });
+    if (!visibleOnAny) {
+      winX = undefined;
+      winY = undefined;
+    }
+  }
+
   mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 920,
+    width: winWidth,
+    height: winHeight,
+    ...(winX !== undefined && winY !== undefined ? { x: winX, y: winY } : {}),
     minWidth: 1024,
     minHeight: 680,
     frame: false,
@@ -96,11 +133,44 @@ function createWindow(): void {
     },
   });
 
+  if (wb?.isMaximized) {
+    mainWindow.maximize();
+  }
+
+  let saveBoundsTimer: NodeJS.Timeout | null = null;
+  const persistWindowBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const isMax = mainWindow.isMaximized();
+    const bounds = isMax ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+    readSettingsFile()
+      .then((cur) =>
+        writeSettingsFile({
+          ...cur,
+          windowBounds: {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            isMaximized: isMax,
+          },
+        })
+      )
+      .catch(() => {});
+  };
+  const schedulePersistBounds = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(persistWindowBounds, 300);
+  };
+
+  mainWindow.on('move', schedulePersistBounds);
+  mainWindow.on('resize', schedulePersistBounds);
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('window:maximized-changed', true);
+    schedulePersistBounds();
   });
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:maximized-changed', false);
+    schedulePersistBounds();
   });
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
@@ -111,27 +181,51 @@ function createWindow(): void {
   }
 
   mainWindow.on('close', (e) => {
+    persistWindowBounds();
     if (!forceClosingWindow && mainWindow) {
       e.preventDefault();
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+        mainWindow.maximize();
+      }
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      mainWindow.focus();
       mainWindow.webContents.send('window:close-requested');
     }
   });
 
   mainWindow.on('closed', () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
     mainWindow = null;
     forceClosingWindow = false;
   });
 }
 
-app.whenReady().then(() => {
-  // Remove Electron's default menu so native Edit->Undo/Redo accelerators never swallow Ctrl+Z / Ctrl+Y
-  Menu.setApplicationMenu(null);
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+// Enforce single instance — only 1 copy of HiveBrush can be open simultaneously
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+    }
   });
-});
+
+  app.whenReady().then(() => {
+    // Remove Electron's default menu so native Edit->Undo/Redo accelerators never swallow Ctrl+Z / Ctrl+Y
+    Menu.setApplicationMenu(null);
+    void createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
@@ -332,6 +426,9 @@ ipcMain.handle('settings:load', async () => {
     swarmUrl: settings.swarmUrl || 'http://localhost:7801',
     swarmToken,
     swarmModel: settings.swarmModel || '',
+    swarmExcludedModels: Array.isArray(settings.swarmExcludedModels) ? settings.swarmExcludedModels : [],
+    swarmExcludedLoraFolders: Array.isArray(settings.swarmExcludedLoraFolders) ? settings.swarmExcludedLoraFolders : [],
+    swarmExtraFolders: Array.isArray(settings.swarmExtraFolders) ? settings.swarmExtraFolders : [],
     showRulers: settings.showRulers,
     showGrid: settings.showGrid,
     gridSize: settings.gridSize,
@@ -350,6 +447,9 @@ ipcMain.handle(
       swarmUrl?: string;
       swarmToken?: string;
       swarmModel?: string;
+      swarmExcludedModels?: string[];
+      swarmExcludedLoraFolders?: string[];
+      swarmExtraFolders?: SwarmExtraFolder[];
       showRulers?: boolean;
       showGrid?: boolean;
       gridSize?: number;
@@ -363,6 +463,11 @@ ipcMain.handle(
       ...(partial.theme !== undefined ? { theme: partial.theme } : {}),
       ...(partial.swarmUrl !== undefined ? { swarmUrl: partial.swarmUrl.trim() || 'http://localhost:7801' } : {}),
       ...(partial.swarmModel !== undefined ? { swarmModel: partial.swarmModel } : {}),
+      ...(partial.swarmExcludedModels !== undefined ? { swarmExcludedModels: partial.swarmExcludedModels } : {}),
+      ...(partial.swarmExcludedLoraFolders !== undefined
+        ? { swarmExcludedLoraFolders: partial.swarmExcludedLoraFolders }
+        : {}),
+      ...(partial.swarmExtraFolders !== undefined ? { swarmExtraFolders: partial.swarmExtraFolders } : {}),
       ...(partial.showRulers !== undefined ? { showRulers: partial.showRulers } : {}),
       ...(partial.showGrid !== undefined ? { showGrid: partial.showGrid } : {}),
       ...(partial.gridSize !== undefined ? { gridSize: partial.gridSize } : {}),
@@ -378,6 +483,95 @@ ipcMain.handle(
     return { ok: true };
   }
 );
+
+ipcMain.handle('dialog:selectFolder', async (_event, title?: string) => {
+  if (!mainWindow) return null;
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: title || 'Select Folder',
+    properties: ['openDirectory'],
+  });
+  if (res.canceled || res.filePaths.length === 0) return null;
+  return res.filePaths[0];
+});
+
+const MODEL_FILE_EXTS = new Set(['.safetensors', '.ckpt', '.gguf', '.pt', '.bin', '.pth']);
+
+async function scanFolderForAssets(
+  rootDir: string,
+  subDir = '',
+  depth = 0
+): Promise<
+  {
+    name: string;
+    title: string;
+    architecture: string;
+    modelClass: string;
+    compatClass: string;
+    standardWidth: number;
+    standardHeight: number;
+    triggerPhrase: string;
+    description: string;
+    loaded: boolean;
+  }[]
+> {
+  if (depth > 4) return [];
+  const results: {
+    name: string;
+    title: string;
+    architecture: string;
+    modelClass: string;
+    compatClass: string;
+    standardWidth: number;
+    standardHeight: number;
+    triggerPhrase: string;
+    description: string;
+    loaded: boolean;
+  }[] = [];
+  try {
+    const dirPath = subDir ? path.join(rootDir, subDir) : rootDir;
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    const rootLabel = path.basename(rootDir) || rootDir;
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        const nextSub = subDir ? `${subDir}/${ent.name}` : ent.name;
+        const child = await scanFolderForAssets(rootDir, nextSub, depth + 1);
+        results.push(...child);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!MODEL_FILE_EXTS.has(ext)) continue;
+        const rel = subDir ? `${rootLabel}/${subDir}/${ent.name}` : `${rootLabel}/${ent.name}`;
+        results.push({
+          name: rel,
+          title: ent.name,
+          architecture: 'custom-folder',
+          modelClass: 'custom-folder',
+          compatClass: rootLabel,
+          standardWidth: 1024,
+          standardHeight: 1024,
+          triggerPhrase: '',
+          description: path.join(dirPath, ent.name),
+          loaded: false,
+        });
+      }
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return results;
+}
+
+ipcMain.handle('swarm:scanExtraFolders', async (_event, folders: SwarmExtraFolder[]) => {
+  const models: Awaited<ReturnType<typeof scanFolderForAssets>> = [];
+  const loras: Awaited<ReturnType<typeof scanFolderForAssets>> = [];
+  if (!Array.isArray(folders)) return { ok: true, models, loras };
+  for (const f of folders) {
+    if (!f || !f.enabled || !f.path) continue;
+    const found = await scanFolderForAssets(f.path);
+    if (f.type === 'models') models.push(...found);
+    else loras.push(...found);
+  }
+  return { ok: true, models, loras };
+});
 
 // =========================================================================
 // SwarmUI Local/LAN API Proxy (Read-only external client — never touches SwarmUI files)
@@ -661,10 +855,11 @@ ipcMain.handle(
     const token = payload.token !== undefined ? payload.token.trim() : decryptSwarmToken(settings);
 
     const fullParams: Record<string, unknown> = {
-      images: 1,
       donotsave: false,
       overrideoutpathformat: SWARM_HIVEBRUSH_OUTPATH,
       ...payload.params,
+      images: 1,
+      batchsize: 1,
     };
 
     let maxProgressEmitted = 0;
@@ -807,6 +1002,25 @@ ipcMain.handle('swarm:listOutputHistory', async (_event, limit = 120) => {
   });
 
   return { ok: true, outputRoot, items: items.filter((i) => i.thumbDataUrl) };
+});
+
+// Delete an image from the SwarmUI HiveBrush output folder on disk
+ipcMain.handle('swarm:deleteOutputImage', async (_event, filePath: string) => {
+  const outputRoot = path.resolve('X:\\SwarmUI\\Output\\local\\HiveBrush');
+  const legacyRoot = path.resolve('X:\\SwarmUI\\Output\\local\\Imagedit');
+  const target = path.resolve(filePath);
+  const allowed =
+    target.toLowerCase().startsWith(outputRoot.toLowerCase() + path.sep) ||
+    target.toLowerCase().startsWith(legacyRoot.toLowerCase() + path.sep);
+  if (!allowed) {
+    return { ok: false, error: 'Refused to delete file outside HiveBrush output folder.' };
+  }
+  try {
+    await fs.unlink(target);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 });
 
 // Suppress unused warning if nativeImage needed later for app icon

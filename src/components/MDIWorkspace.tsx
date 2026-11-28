@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { DetectedObjectSegment, EditorDocument, MaterialState, ToolId, ToolSettings } from '../types/editor';
+import { AiProviderConfig, DetectedObjectSegment, EditorDocument, MaterialState, ToolId, ToolSettings } from '../types/editor';
 import { CanvasViewport, CursorSampleInfo } from './CanvasViewport';
 import { CropBoxRect } from './ToolOptionsBar';
 
@@ -9,6 +9,7 @@ interface MDIWorkspaceProps {
   windowMode: 'mdi' | 'tabbed';
   renderVersion: number;
   activeTool: ToolId;
+  aiProviderConfig?: AiProviderConfig;
   settings: ToolSettings;
   materials: MaterialState;
   showRulers: boolean;
@@ -46,6 +47,7 @@ export const MDIWorkspace: React.FC<MDIWorkspaceProps> = ({
   windowMode,
   renderVersion,
   activeTool,
+  aiProviderConfig,
   settings,
   materials,
   showRulers,
@@ -185,22 +187,27 @@ export const MDIWorkspace: React.FC<MDIWorkspaceProps> = ({
                 <button
                   type="button"
                   className="psp-btn"
-                  disabled={!swarmConnected}
+                  disabled={aiProviderConfig?.id === 'swarm' && !swarmConnected}
                   style={{
                     padding: '5px 8px',
-                    background: swarmConnected ? '#7a28cb' : undefined,
-                    color: swarmConnected ? '#ffffff' : undefined,
+                    background:
+                      aiProviderConfig?.id !== 'swarm' || swarmConnected
+                        ? `linear-gradient(90deg, ${aiProviderConfig?.gradStart || '#4b1a8a'}, ${aiProviderConfig?.gradMid || '#7a28cb'}, ${aiProviderConfig?.gradEnd || '#9d5df0'})`
+                        : undefined,
+                    color: aiProviderConfig?.id !== 'swarm' || swarmConnected ? '#ffffff' : undefined,
                     fontWeight: 700,
-                    opacity: swarmConnected ? 1 : 0.55,
+                    opacity: aiProviderConfig?.id !== 'swarm' || swarmConnected ? 1 : 0.55,
                   }}
                   title={
-                    swarmConnected
-                      ? 'Generate a brand-new image with local SwarmUI (512×512 to 2048×2048)'
-                      : 'SwarmUI is not connected — start SwarmUI and click Refresh in Models & LoRAs'
+                    aiProviderConfig?.id === 'swarm'
+                      ? swarmConnected
+                        ? 'Generate a brand-new image with local SwarmUI (512×512 to 2048×2048)'
+                        : 'SwarmUI is not connected — start SwarmUI and click Refresh in Models & LoRAs'
+                      : `Generate a brand-new image with ${aiProviderConfig?.label || 'AI'}`
                   }
                   onClick={onOpenSwarmGenerate}
                 >
-                  SwarmUI Generate
+                  {aiProviderConfig?.shortLabel || 'SwarmUI'} Generate
                 </button>
                 <button
                   type="button"
@@ -257,6 +264,7 @@ export const MDIWorkspace: React.FC<MDIWorkspaceProps> = ({
             doc={activeDoc}
             renderVersion={renderVersion}
             activeTool={activeTool}
+          aiProviderConfig={aiProviderConfig}
             settings={settings}
             materials={materials}
             showRulers={showRulers}
@@ -341,6 +349,7 @@ export const MDIWorkspace: React.FC<MDIWorkspaceProps> = ({
                   doc={doc}
                   renderVersion={renderVersion}
                   activeTool={activeTool}
+          aiProviderConfig={aiProviderConfig}
                   settings={settings}
                   materials={materials}
                   showRulers={showRulers}

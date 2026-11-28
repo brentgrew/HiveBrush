@@ -201,31 +201,6 @@ export const StandardToolbar: React.FC<StandardToolbarProps> = ({
         <span>One Step Fix</span>
       </button>
 
-      <button
-        type="button"
-        className="psp-btn"
-        disabled={!swarmConnected}
-        style={{
-          height: 22,
-          padding: '0 8px',
-          gap: 4,
-          marginLeft: 2,
-          background: swarmConnected ? '#7a28cb' : undefined,
-          color: swarmConnected ? '#ffffff' : undefined,
-          fontWeight: 700,
-          opacity: swarmConnected ? 1 : 0.55,
-        }}
-        title={
-          swarmConnected
-            ? 'Open SwarmUI Generation & Inpainting panel (F10)'
-            : 'SwarmUI is not connected — start SwarmUI and click Refresh in Models & LoRAs'
-        }
-        onClick={onOpenSwarmGenerate}
-      >
-        <Sparkles size={13} />
-        <span>SwarmUI Generate</span>
-      </button>
-
       <div style={{ flex: 1 }} />
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginRight: 2 }}>

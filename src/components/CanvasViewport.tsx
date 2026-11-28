@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AiProviderConfig,
   DetectedObjectSegment,
   EditorDocument,
   MaterialState,
@@ -7,7 +8,7 @@ import {
   ToolId,
   ToolSettings,
 } from '../types/editor';
-import { blendModeToComposite, compositeDocument, rgbToHex } from '../engine/canvasEngine';
+import { blendModeToComposite, compositeDocument, createLayer, rgbToHex } from '../engine/canvasEngine';
 import { traceMaskContours } from '../services/objectSegmentationService';
 import {
   blendWithSelectionMask,
@@ -44,6 +45,7 @@ interface CanvasViewportProps {
   doc: EditorDocument;
   renderVersion: number;
   activeTool: ToolId;
+  aiProviderConfig?: AiProviderConfig;
   settings: ToolSettings;
   materials: MaterialState;
   showRulers: boolean;
@@ -68,6 +70,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   doc,
   renderVersion,
   activeTool,
+  aiProviderConfig,
   settings,
   materials,
   showRulers,
@@ -93,6 +96,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const hRulerRef = useRef<HTMLCanvasElement>(null);
   const vRulerRef = useRef<HTMLCanvasElement>(null);
 
+  const liveCursorDocPosRef = useRef<{ x: number; y: number } | null>(null);
   const [cursorDocPos, setCursorDocPos] = useState<{ x: number; y: number } | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const [selModifier, setSelModifier] = useState<'none' | 'add' | 'subtract'>('none');
@@ -112,6 +116,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   >('none');
   const warpFieldRef = useRef<WarpFieldState | null>(null);
   const lastWarpSeqRef = useRef<number>(0);
+  const justCommittedWarpRef = useRef<boolean>(false);
+  const cropDragActionRef = useRef<{
+    kind: 'new' | 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+    origBox: CropBoxRect;
+  } | null>(null);
   const panStartRef = useRef<{ clientX: number; clientY: number; panX: number; panY: number }>({
     clientX: 0,
     clientY: 0,
@@ -119,6 +128,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     panY: 0,
   });
   const layerDragStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const cloneDocOffsetRef = useRef<{ dx: number; dy: number } | null>(null);
   const selectionDragStartRef = useRef<{
     mask: Uint8Array;
     width: number;
@@ -130,8 +140,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const liveCompositeRef = useRef<HTMLCanvasElement | null>(null);
   const aiMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveAiMaskRef = useRef<Uint8Array | null>(null);
+  const aiMaskStrokeBaseRef = useRef<Uint8Array | null>(null);
+  const aiMaskStrokeVisitedRef = useRef<Uint8Array | null>(null);
   const aiMaskBoundsRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const lastContourComputeRef = useRef<number>(0);
+  const liveAiMaskContoursRef = useRef<Float32Array[]>([]);
   const [aiMaskContours, setAiMaskContours] = useState<Float32Array[]>([]);
   const [aiMaskRev, setAiMaskRev] = useState(0);
   const [previewDragEnd, setPreviewDragEnd] = useState<{ x: number; y: number } | null>(null);
@@ -188,6 +201,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     if (!am || am.length !== w * h) {
       aiMaskCanvasRef.current = null;
       aiMaskBoundsRef.current = null;
+      liveAiMaskContoursRef.current = [];
       setAiMaskContours([]);
       setAiMaskRev((v) => v + 1);
       return;
@@ -211,6 +225,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     if (maxX < minX || maxY < minY) {
       aiMaskCanvasRef.current = null;
       aiMaskBoundsRef.current = null;
+      liveAiMaskContoursRef.current = [];
       setAiMaskContours([]);
       setAiMaskRev((v) => v + 1);
       return;
@@ -250,15 +265,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }
     }
     fctx.putImageData(maskImg, minX, minY);
-    setAiMaskContours(traceMaskContours(am, w, h, bounds));
+    const rebuiltContours = traceMaskContours(am, w, h, bounds);
+    liveAiMaskContoursRef.current = rebuiltContours;
+    setAiMaskContours(rebuiltContours);
     setAiMaskRev((v) => v + 1);
   }, [doc.aiMask, doc.width, doc.height]);
 
-  // Incrementally stamp or erase a brush stroke segment on the offscreen OPAQUE white mask canvas (zero anti-alias seam tracers!)
+  // Sync the affected bounding box of workingMask directly onto aiMaskCanvasRef so per-stroke opacities render accurately
   const stampLiveMaskCanvasSegment = useCallback(
     (x0: number, y0: number, x1: number, y1: number, brushSize: number, erase: boolean) => {
       const w = doc.width;
       const h = doc.height;
+      const mask = liveAiMaskRef.current;
+      if (!mask || mask.length !== w * h) return;
+
       let mc = aiMaskCanvasRef.current;
       if (!mc) {
         if (erase) return;
@@ -272,42 +292,44 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }
       const mctx = mc.getContext('2d')!;
       const r = Math.max(2, brushSize / 2);
-      mctx.save();
-      mctx.lineCap = 'round';
-      mctx.lineJoin = 'round';
-      mctx.lineWidth = r * 2;
-      if (erase) {
-        mctx.globalCompositeOperation = 'destination-out';
-        mctx.strokeStyle = 'rgba(0,0,0,1)';
-        mctx.fillStyle = 'rgba(0,0,0,1)';
-      } else {
-        mctx.globalCompositeOperation = 'source-over';
-        mctx.strokeStyle = '#ffffff';
-        mctx.fillStyle = '#ffffff';
-      }
-      mctx.beginPath();
-      mctx.moveTo(x0, y0);
-      mctx.lineTo(x1, y1);
-      mctx.stroke();
-      mctx.beginPath();
-      mctx.arc(x1, y1, r, 0, Math.PI * 2);
-      mctx.fill();
-      mctx.restore();
 
-      // Expand tracked mask bounding box for fast live rainbow contour updates while dragging
+      // Update only the dirty bounding box around the stroke segment from workingMask
       const pad = Math.ceil(r) + 2;
       const segMinX = Math.max(0, Math.floor(Math.min(x0, x1) - pad));
       const segMinY = Math.max(0, Math.floor(Math.min(y0, y1) - pad));
       const segMaxX = Math.min(w - 1, Math.ceil(Math.max(x0, x1) + pad));
       const segMaxY = Math.min(h - 1, Math.ceil(Math.max(y0, y1) + pad));
+      const bw = segMaxX - segMinX + 1;
+      const bh = segMaxY - segMinY + 1;
+      if (bw > 0 && bh > 0) {
+        const img = mctx.createImageData(bw, bh);
+        const md = img.data;
+        for (let y = 0; y < bh; y++) {
+          const srcRow = (segMinY + y) * w + segMinX;
+          const dstRow = y * bw;
+          for (let x = 0; x < bw; x++) {
+            const v = mask[srcRow + x];
+            if (v > 0) {
+              const idx = (dstRow + x) * 4;
+              md[idx] = 255;
+              md[idx + 1] = 255;
+              md[idx + 2] = 255;
+              md[idx + 3] = v;
+            }
+          }
+        }
+        mctx.putImageData(img, segMinX, segMinY);
+      }
+
+      // Expand tracked mask bounding box for live purple contour updates while dragging
       const prevB = aiMaskBoundsRef.current;
       if (!prevB) {
         if (!erase) {
           aiMaskBoundsRef.current = {
             x: segMinX,
             y: segMinY,
-            w: Math.max(1, segMaxX - segMinX + 1),
-            h: Math.max(1, segMaxY - segMinY + 1),
+            w: Math.max(1, bw),
+            h: Math.max(1, bh),
           };
         }
       } else {
@@ -321,20 +343,24 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     [doc.width, doc.height]
   );
 
-  // Recompute rainbow contours live during drawing (throttled ~35ms so brush stays 60fps AND rainbow wraps your stroke in real time!)
-  const updateLiveRainbowContours = useCallback(
+    // Compute live rainbow contours immediately in ref (zero React state lag!)
+    const updateLiveRainbowContours = useCallback(
     (force = false) => {
       const now = performance.now();
-      if (!force && now - lastContourComputeRef.current < 34) return;
+      if (!force && now - lastContourComputeRef.current < 16) return;
       lastContourComputeRef.current = now;
       const mask = liveAiMaskRef.current;
       const bounds = aiMaskBoundsRef.current;
       if (!mask || !bounds || mask.length !== doc.width * doc.height) {
+        liveAiMaskContoursRef.current = [];
         setAiMaskContours([]);
         return;
       }
       const nextContours = traceMaskContours(mask, doc.width, doc.height, bounds);
-      setAiMaskContours(nextContours);
+      liveAiMaskContoursRef.current = nextContours;
+      if (force || nextContours.length === 0) {
+        setAiMaskContours(nextContours);
+      }
     },
     [doc.width, doc.height]
   );
@@ -380,18 +406,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     redrawComposite();
   }, [redrawComposite, renderVersion]);
 
-  // Reset warp deformation field when switching away from warp tool, changing layer/doc, or jumping history (Undo/Redo)
+  // Reset warp deformation field whenever switching away from warp tool, changing layer/doc, or jumping history (Undo/Redo)
   const lastHistoryIndexRef = useRef(doc.historyIndex);
   useEffect(() => {
-    const historyChangedExternally = doc.historyIndex !== lastHistoryIndexRef.current;
+    const prevIdx = lastHistoryIndexRef.current;
     lastHistoryIndexRef.current = doc.historyIndex;
     if (activeTool !== 'warp' && warpFieldRef.current) {
       warpFieldRef.current = null;
       onWarpSessionChange?.(false);
-    } else if (historyChangedExternally && !isDrawingRef.current && warpFieldRef.current) {
-      // Only clear if history jumped (Undo/Redo), not right after our own warp stroke commit
-      const curLabel = doc.history[doc.historyIndex]?.label || '';
-      if (!curLabel.startsWith('Warp Brush')) {
+    } else if (doc.historyIndex !== prevIdx && !isDrawingRef.current && warpFieldRef.current) {
+      if (justCommittedWarpRef.current) {
+        justCommittedWarpRef.current = false;
+      } else {
+        // Any Undo / Redo / History jump invalidates the cached warp deformation field
         warpFieldRef.current = null;
         onWarpSessionChange?.(false);
       }
@@ -449,71 +476,84 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ctx.restore();
       }
 
-      // 2. SwarmUI Inpaint Mask Overlay (pure uniform translucent WHITE fill + slowly circling, oscillating glowing rainbow outline)
-      if (aiMaskCanvasRef.current) {
+      // 2. SwarmUI Inpaint Mask Overlay (capped at 90% viewed opacity so underlying image is always visible + purple titlebar-gradient outline)
+      const maskLayer = doc.layers.find((l) => l.name === 'Mask');
+      const isMaskLayerVisible = maskLayer ? maskLayer.visible : true;
+      const maskLayerOpacity = maskLayer ? Math.min(0.9, Math.max(0, maskLayer.opacity)) : 0.9;
+      if (aiMaskCanvasRef.current && isMaskLayerVisible) {
         ctx.save();
-        ctx.globalAlpha = 0.745;
+        ctx.globalAlpha = maskLayerOpacity;
         ctx.drawImage(aiMaskCanvasRef.current, 0, 0);
         ctx.restore();
 
-        if (aiMaskContours.length > 0) {
+        const activeContours = liveAiMaskContoursRef.current;
+        if (activeContours.length > 0) {
           ctx.save();
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
           const baseLw = Math.max(0.8, 2.2 / doc.zoom);
-          // Gentle breathing oscillation in glow intensity and stroke width
-          const pulse = 0.78 + 0.22 * Math.sin(timeSec * 3.1);
-          // Slow clockwise rainbow rotation (1 full revolution every ~9 seconds)
-          const cycleAngle = timeSec * 0.7;
+          const zoomClamp = Math.max(0.35, Math.min(2, doc.zoom));
+          // Smooth 0..1 breathing wave for a clear glowing pulse
+          const wave = 0.5 + 0.5 * Math.sin(timeSec * 3.2);
+          const gradShift = Math.sin(timeSec * 1.4) * 0.5 + 0.5;
 
-          for (const poly of aiMaskContours) {
+          const cStart = aiProviderConfig?.gradStart || '#4b1a8a';
+          const cMid = aiProviderConfig?.gradMid || '#7a28cb';
+          const cEnd = aiProviderConfig?.gradEnd || '#9d5df0';
+          const cGlow = aiProviderConfig?.glowColor || '#b77dff';
+          const cCore = aiProviderConfig?.coreColor || '#e2c4ff';
+
+          const grad = ctx.createLinearGradient(
+            0,
+            0,
+            doc.width * (0.6 + gradShift * 0.4),
+            doc.height * (0.4 + (1 - gradShift) * 0.6)
+          );
+          grad.addColorStop(0, cStart);
+          grad.addColorStop(0.5, cMid);
+          grad.addColorStop(1, cEnd);
+
+          for (const poly of activeContours) {
             const n = poly.length >> 1;
             if (n < 3) continue;
-
-            // Compute contour center for smooth angular rainbow gradient circling the selection
-            let cx = 0;
-            let cy = 0;
-            for (let i = 0; i < poly.length; i += 2) {
-              cx += poly[i];
-              cy += poly[i + 1];
+            // Smooth closed quadratic Bezier path through midpoints so pixel-grid stair-stepping disappears
+            const lastX = poly[(n - 1) * 2];
+            const lastY = poly[(n - 1) * 2 + 1];
+            ctx.beginPath();
+            ctx.moveTo((lastX + poly[0]) * 0.5, (lastY + poly[1]) * 0.5);
+            for (let i = 0; i < n; i++) {
+              const cx = poly[i * 2];
+              const cy = poly[i * 2 + 1];
+              const next = (i + 1) % n;
+              const nx = poly[next * 2];
+              const ny = poly[next * 2 + 1];
+              ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
             }
-            cx /= n;
-            cy /= n;
+            ctx.closePath();
 
-            // Draw glowing multi-segment rainbow loop around the contour
-            const segStride = Math.max(1, Math.floor(n / 72));
-            for (let i = 0; i < n; i += segStride) {
-              const x0 = poly[i * 2];
-              const y0 = poly[i * 2 + 1];
-              const endIdx = Math.min(i + segStride, n);
-              const mx = poly[((i + endIdx) >> 1) * 2] ?? x0;
-              const my = poly[((i + endIdx) >> 1) * 2 + 1] ?? y0;
-              const angle = Math.atan2(my - cy, mx - cx);
-              // Map angle + circling time phase + perimeter progress to 0..360 hue
-              const hue = (((angle + cycleAngle) * 180) / Math.PI + (i / n) * 120 + 720) % 360;
-              const light = Math.round(56 + 12 * Math.sin(timeSec * 2.6 + (i / n) * Math.PI * 2));
-              const color = `hsl(${hue.toFixed(1)}, 100%, ${light}%)`;
+            // Wide pulsing outer bloom matching active AI provider theme
+            ctx.globalAlpha = 0.35 + 0.65 * wave;
+            ctx.shadowColor = cGlow;
+            ctx.shadowBlur = (4 + 20 * wave) / zoomClamp;
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = baseLw * (1.1 + 0.85 * wave);
+            ctx.stroke();
 
-              ctx.beginPath();
-              ctx.moveTo(x0, y0);
-              for (let j = i + 1; j <= endIdx; j++) {
-                const idx = (j % n) * 2;
-                ctx.lineTo(poly[idx], poly[idx + 1]);
-              }
+            // Solid gradient body
+            ctx.globalAlpha = 0.85 + 0.15 * wave;
+            ctx.shadowColor = cEnd;
+            ctx.shadowBlur = (3 + 10 * wave) / zoomClamp;
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = baseLw * (1.05 + 0.25 * wave);
+            ctx.stroke();
 
-              // Outer soft rainbow aura glow
-              ctx.shadowColor = color;
-              ctx.shadowBlur = (9 * pulse) / Math.max(0.35, Math.min(2, doc.zoom));
-              ctx.strokeStyle = color;
-              ctx.lineWidth = baseLw * (1.2 + 0.25 * pulse);
-              ctx.stroke();
-
-              // Bright inner core highlight so the rainbow pops on both dark and bright photos
-              ctx.shadowBlur = 0;
-              ctx.strokeStyle = `hsla(${hue.toFixed(1)}, 100%, 82%, 0.9)`;
-              ctx.lineWidth = baseLw * 0.48;
-              ctx.stroke();
-            }
+            // Glowing bright inner core pulsing in brightness
+            ctx.globalAlpha = 0.45 + 0.55 * wave;
+            ctx.shadowColor = cCore;
+            ctx.shadowBlur = (2 + 8 * wave) / zoomClamp;
+            ctx.strokeStyle = cCore;
+            ctx.lineWidth = baseLw * (0.35 + 0.25 * wave);
+            ctx.stroke();
           }
           ctx.restore();
         }
@@ -750,6 +790,29 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ctx.moveTo(cropBox.x, cropBox.y + (cropBox.h * 2) / 3);
         ctx.lineTo(cropBox.x + cropBox.w, cropBox.y + (cropBox.h * 2) / 3);
         ctx.stroke();
+
+        // 8 Interactive Crop Resize Handles (4 corners + 4 edge midpoints)
+        const hs = Math.max(5, 8 / doc.zoom);
+        const halfH = hs / 2;
+        const cx = cropBox.x + cropBox.w / 2;
+        const cy = cropBox.y + cropBox.h / 2;
+        const handles = [
+          [cropBox.x, cropBox.y],
+          [cx, cropBox.y],
+          [cropBox.x + cropBox.w, cropBox.y],
+          [cropBox.x + cropBox.w, cy],
+          [cropBox.x + cropBox.w, cropBox.y + cropBox.h],
+          [cx, cropBox.y + cropBox.h],
+          [cropBox.x, cropBox.y + cropBox.h],
+          [cropBox.x, cy],
+        ];
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = Math.max(1, 1.2 / doc.zoom);
+        for (const [hx, hy] of handles) {
+          ctx.fillRect(hx - halfH, hy - halfH, hs, hs);
+          ctx.strokeRect(hx - halfH, hy - halfH, hs, hs);
+        }
         ctx.restore();
       }
 
@@ -766,9 +829,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         }
       }
 
-      // 7. Clone Source Crosshair
+      // 7. Clone Source Crosshair (moves in real time with the brush once locked/used!)
       if (activeTool === 'clone' && doc.cloneSource) {
-        const { x, y } = doc.cloneSource;
+        const livePos =
+          cloneDocOffsetRef.current && cursorDocPos
+            ? { x: cursorDocPos.x + cloneDocOffsetRef.current.dx, y: cursorDocPos.y + cloneDocOffsetRef.current.dy }
+            : doc.cloneSource;
+        const { x, y } = livePos;
         const r = 7 / doc.zoom;
         ctx.save();
         ctx.strokeStyle = '#000000';
@@ -786,9 +853,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ctx.restore();
       }
 
-      // 8. Live Brush / AI Mask Size Cursor Ring
+      // 8. Live Brush / AI Mask Size Cursor Ring (uses liveCursorDocPosRef so ring stays locked to pointer with 0 frame lag)
+      const liveCursor = liveCursorDocPosRef.current || cursorDocPos;
       const showRing =
-        cursorDocPos &&
+        liveCursor &&
         !spacePressed &&
         [
           'brush',
@@ -798,6 +866,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           'clone',
           'eraser',
           'bg-eraser',
+          'lighten-darken',
           'dodge-burn',
           'soften-sharpen',
           'smudge',
@@ -807,7 +876,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           'ai-mask',
         ].includes(activeTool);
 
-      if (showRing && cursorDocPos) {
+      if (showRing && liveCursor) {
         const rad = Math.max(
           1,
           (activeTool === 'ai-mask'
@@ -820,7 +889,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ctx.strokeStyle = '#000000';
         ctx.lineWidth = Math.max(1, 1.6 / doc.zoom);
         ctx.beginPath();
-        ctx.arc(cursorDocPos.x, cursorDocPos.y, rad, 0, Math.PI * 2);
+        ctx.arc(liveCursor.x, liveCursor.y, rad, 0, Math.PI * 2);
         ctx.stroke();
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = Math.max(0.7, 1.0 / doc.zoom);
@@ -1026,7 +1095,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
     // Ctrl + Mouse Wheel = change opacity
     if (e.ctrlKey && onUpdateToolSettings) {
-      if (activeTool === 'fill' || activeTool === 'gradient') {
+      if (activeTool === 'ai-mask') {
+        onUpdateToolSettings({ aiMaskOpacity: Math.max(10, Math.min(100, (settings.aiMaskOpacity ?? 75) + dir * 5)) });
+      } else if (activeTool === 'fill' || activeTool === 'gradient') {
         onUpdateToolSettings({ fillOpacity: Math.max(1, Math.min(100, settings.fillOpacity + dir * 5)) });
       } else {
         onUpdateToolSettings({ brushOpacity: Math.max(1, Math.min(100, settings.brushOpacity + dir * 5)) });
@@ -1103,8 +1174,25 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return;
     }
 
+    // The Mask layer is reserved strictly for the Inpaint Mask Brush tool;
+    // block all other painting/editing tools from modifying it.
+    const activeLayerObj = doc.layers.find((l) => l.id === doc.activeLayerId);
+    const isMaskLayerActive = activeLayerObj?.name === 'Mask';
+    const isAllowedOnMaskLayer =
+      activeTool === 'ai-mask' ||
+      activeTool === 'select-rect' ||
+      activeTool === 'select-ellipse' ||
+      activeTool === 'select-lasso' ||
+      activeTool === 'select-poly' ||
+      activeTool === 'magic-wand' ||
+      activeTool === 'crop';
+    if (isMaskLayerActive && !isAllowedOnMaskLayer) {
+      return;
+    }
+
     // Clone brush right-click sets clone source (authentic PSP 8 behavior!)
     if (activeTool === 'clone' && isRight) {
+      cloneDocOffsetRef.current = null;
       onUpdateDocLive((d) => {
         d.cloneSource = { x: pt.x, y: pt.y, layerId: d.activeLayerId };
       }, false);
@@ -1226,16 +1314,47 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return;
     }
 
-    // Crop Tool
+    // Crop Tool (supports dragging 8 handles, moving inside the box, or drawing a new crop box)
     if (activeTool === 'crop') {
       if (isRight) return;
       dragModeRef.current = 'crop';
       isDrawingRef.current = true;
-      startPtRef.current = {
+      startPtRef.current = pt;
+
+      if (cropBox && cropBox.w > 2 && cropBox.h > 2) {
+        const hitTol = Math.max(8, 12 / doc.zoom);
+        const x1 = cropBox.x;
+        const y1 = cropBox.y;
+        const x2 = cropBox.x + cropBox.w;
+        const y2 = cropBox.y + cropBox.h;
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        const near = (ax: number, ay: number) => Math.abs(pt.x - ax) <= hitTol && Math.abs(pt.y - ay) <= hitTol;
+
+        let kind: 'new' | 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se' = 'new';
+        if (near(x1, y1)) kind = 'nw';
+        else if (near(x2, y1)) kind = 'ne';
+        else if (near(x1, y2)) kind = 'sw';
+        else if (near(x2, y2)) kind = 'se';
+        else if (near(mx, y1) || (Math.abs(pt.y - y1) <= hitTol && pt.x >= x1 && pt.x <= x2)) kind = 'n';
+        else if (near(mx, y2) || (Math.abs(pt.y - y2) <= hitTol && pt.x >= x1 && pt.x <= x2)) kind = 's';
+        else if (near(x1, my) || (Math.abs(pt.x - x1) <= hitTol && pt.y >= y1 && pt.y <= y2)) kind = 'w';
+        else if (near(x2, my) || (Math.abs(pt.x - x2) <= hitTol && pt.y >= y1 && pt.y <= y2)) kind = 'e';
+        else if (pt.x > x1 && pt.x < x2 && pt.y > y1 && pt.y < y2) kind = 'move';
+
+        if (kind !== 'new') {
+          cropDragActionRef.current = { kind, origBox: { ...cropBox } };
+          return;
+        }
+      }
+
+      const clampedStart = {
         x: Math.max(0, Math.min(doc.width, pt.x)),
         y: Math.max(0, Math.min(doc.height, pt.y)),
       };
-      onCropBoxChange({ x: startPtRef.current.x, y: startPtRef.current.y, w: 1, h: 1 });
+      startPtRef.current = clampedStart;
+      cropDragActionRef.current = { kind: 'new', origBox: { x: clampedStart.x, y: clampedStart.y, w: 1, h: 1 } };
+      onCropBoxChange({ x: Math.round(clampedStart.x), y: Math.round(clampedStart.y), w: 1, h: 1 });
       return;
     }
 
@@ -1283,7 +1402,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (!target) return;
       const tctx = target.targetCanvas.getContext('2d')!;
       strokeBeforeRef.current = tctx.getImageData(0, 0, target.targetCanvas.width, target.targetCanvas.height);
+      // Always snapshot fresh base pixels on stroke start (except when Unwarping an active session)
+      // so stale pre-undo/pre-edit pixels can never bleed through.
       if (
+        settings.warpMode !== 'unwarp' ||
         !warpFieldRef.current ||
         warpFieldRef.current.layerId !== target.layer.id ||
         warpFieldRef.current.width !== target.targetCanvas.width ||
@@ -1314,7 +1436,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return;
     }
 
-    // SwarmUI Inpaint Mask Brush (always paints pure white overlay mask; Alt+Click fills hovered detected object!)
+    // SwarmUI Inpaint Mask Brush (creates a "Mask" layer in Layers on first click + zero-lag contour drawing)
     if (activeTool === 'ai-mask') {
       if (e.altKey && hoveredSegment && onClickDetectedObject) {
         onClickDetectedObject(hoveredSegment, !isRight, isRight);
@@ -1323,17 +1445,40 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       dragModeRef.current = 'ai-mask';
       isDrawingRef.current = true;
       lastPtRef.current = pt;
+      liveCursorDocPosRef.current = pt;
       const erase = isRight || settings.aiMaskMode === 'erase';
       const workingMask =
         doc.aiMask && doc.aiMask.length === doc.width * doc.height
           ? new Uint8Array(doc.aiMask)
           : new Uint8Array(doc.width * doc.height);
-      paintAiMaskSegment(workingMask, doc.width, doc.height, pt.x, pt.y, pt.x, pt.y, settings.aiMaskSize, erase);
+      const baseMask = new Uint8Array(workingMask);
+      const visited = new Uint8Array(doc.width * doc.height);
+      aiMaskStrokeBaseRef.current = baseMask;
+      aiMaskStrokeVisitedRef.current = visited;
+      paintAiMaskSegment(
+        workingMask,
+        doc.width,
+        doc.height,
+        pt.x,
+        pt.y,
+        pt.x,
+        pt.y,
+        settings.aiMaskSize,
+        erase,
+        settings.aiMaskOpacity ?? 75,
+        baseMask,
+        visited
+      );
       liveAiMaskRef.current = workingMask;
       stampLiveMaskCanvasSegment(pt.x, pt.y, pt.x, pt.y, settings.aiMaskSize, erase);
       updateLiveRainbowContours(true);
       onUpdateDocLive((d) => {
         d.aiMask = workingMask;
+        if (!erase && !d.layers.some((l) => l.name.toLowerCase() === 'mask')) {
+          const maskLayer = createLayer(d.width, d.height, 'Mask');
+          d.layers.push(maskLayer);
+          d.activeLayerId = maskLayer.id;
+        }
       }, false);
       drawOverlay(0, performance.now() / 1000);
       return;
@@ -1388,9 +1533,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       bgEraseSampleRef.current = [sp[0], sp[1], sp[2]];
     }
 
+    if (activeTool === 'clone' && doc.cloneSource) {
+      if (!cloneDocOffsetRef.current || !settings.cloneAligned) {
+        cloneDocOffsetRef.current = {
+          dx: doc.cloneSource.x - pt.x,
+          dy: doc.cloneSource.y - pt.y,
+        };
+      }
+    }
     const cloneOffset =
-      activeTool === 'clone' && doc.cloneSource
-        ? { dx: doc.cloneSource.x - target.layer.x - lx, dy: doc.cloneSource.y - target.layer.y - ly }
+      activeTool === 'clone' && cloneDocOffsetRef.current
+        ? {
+            dx: cloneDocOffsetRef.current.dx + target.layer.x,
+            dy: cloneDocOffsetRef.current.dy + target.layer.y,
+          }
         : null;
 
     if (useStrokeOpacityBuffer && strokeBaseCanvasRef.current && strokeBufferCanvasRef.current) {
@@ -1513,7 +1669,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent) => {
     const pt = clientToDocCoords(e.clientX, e.clientY);
-    setCursorDocPos(pt);
+    liveCursorDocPosRef.current = pt;
+    if (dragModeRef.current !== 'ai-mask') {
+      setCursorDocPos(pt);
+    }
 
     // Update status bar pixel readout
     const disp = displayCanvasRef.current;
@@ -1593,6 +1752,36 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
 
     if (dragModeRef.current === 'crop') {
+      const action = cropDragActionRef.current;
+      if (action && action.kind !== 'new') {
+        const ob = action.origBox;
+        const dx = Math.round(pt.x - startPtRef.current.x);
+        const dy = Math.round(pt.y - startPtRef.current.y);
+        let nx = ob.x;
+        let ny = ob.y;
+        let nw = ob.w;
+        let nh = ob.h;
+        if (action.kind === 'move') {
+          nx = Math.max(0, Math.min(doc.width - ob.w, ob.x + dx));
+          ny = Math.max(0, Math.min(doc.height - ob.h, ob.y + dy));
+        } else {
+          let x1 = ob.x;
+          let y1 = ob.y;
+          let x2 = ob.x + ob.w;
+          let y2 = ob.y + ob.h;
+          if (action.kind.includes('w')) x1 = Math.max(0, Math.min(x2 - 4, ob.x + dx));
+          if (action.kind.includes('e')) x2 = Math.min(doc.width, Math.max(x1 + 4, ob.x + ob.w + dx));
+          if (action.kind.includes('n')) y1 = Math.max(0, Math.min(y2 - 4, ob.y + dy));
+          if (action.kind.includes('s')) y2 = Math.min(doc.height, Math.max(y1 + 4, ob.y + ob.h + dy));
+          nx = Math.round(x1);
+          ny = Math.round(y1);
+          nw = Math.max(4, Math.round(x2 - x1));
+          nh = Math.max(4, Math.round(y2 - y1));
+        }
+        onCropBoxChange({ x: nx, y: ny, w: nw, h: nh });
+        return;
+      }
+
       const sx = startPtRef.current.x;
       const sy = startPtRef.current.y;
       let ex = Math.max(0, Math.min(doc.width, pt.x));
@@ -1656,12 +1845,22 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         workingMask = new Uint8Array(doc.width * doc.height);
         liveAiMaskRef.current = workingMask;
       }
-      paintAiMaskSegment(workingMask, doc.width, doc.height, lp.x, lp.y, pt.x, pt.y, settings.aiMaskSize, erase);
+      paintAiMaskSegment(
+        workingMask,
+        doc.width,
+        doc.height,
+        lp.x,
+        lp.y,
+        pt.x,
+        pt.y,
+        settings.aiMaskSize,
+        erase,
+        settings.aiMaskOpacity ?? 75,
+        aiMaskStrokeBaseRef.current,
+        aiMaskStrokeVisitedRef.current
+      );
       stampLiveMaskCanvasSegment(lp.x, lp.y, pt.x, pt.y, settings.aiMaskSize, erase);
       updateLiveRainbowContours(false);
-      onUpdateDocLive((d) => {
-        d.aiMask = workingMask!;
-      }, false);
       lastPtRef.current = pt;
       drawOverlay(0, performance.now() / 1000);
       return;
@@ -1743,10 +1942,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         }
       } else {
         const cloneOffset =
-          activeTool === 'clone' && doc.cloneSource
+          activeTool === 'clone' && cloneDocOffsetRef.current
             ? {
-                dx: doc.cloneSource.x - target.layer.x - startPtRef.current.x,
-                dy: doc.cloneSource.y - target.layer.y - startPtRef.current.y,
+                dx: cloneDocOffsetRef.current.dx + target.layer.x,
+                dy: cloneDocOffsetRef.current.dy + target.layer.y,
               }
             : null;
 
@@ -1795,6 +1994,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
 
     if (mode === 'ai-mask') {
+      aiMaskStrokeBaseRef.current = null;
+      aiMaskStrokeVisitedRef.current = null;
       const erase = useBgBtnRef.current || settings.aiMaskMode === 'erase';
       const finalMask = liveAiMaskRef.current ? new Uint8Array(liveAiMaskRef.current) : null;
       onUpdateDocLive((d) => {
@@ -1909,6 +2110,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         redrawComposite();
       }
       strokeBeforeRef.current = null;
+      justCommittedWarpRef.current = true;
       onCommitCanvasEdit(`Warp Brush (${settings.warpMode})`);
       return;
     }
@@ -2026,6 +2228,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onPointerLeave={() => {
+          liveCursorDocPosRef.current = null;
           setCursorDocPos(null);
           onCursorMove(null);
         }}

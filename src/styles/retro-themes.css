@@ -1025,17 +1025,7 @@ input[type='range'].psp-slider::-webkit-slider-thumb {
 }
 
 .psp-rainbow-progress-fill {
-  background: linear-gradient(
-    90deg,
-    #ff3b5c,
-    #ff9900,
-    #ffee00,
-    #2be67b,
-    #00d4ff,
-    #8c4dff,
-    #ff3bd4,
-    #ff3b5c
-  );
+  background: linear-gradient(90deg, #4b1a8a, #7a28cb, #9d5df0, #7a28cb, #4b1a8a);
   background-size: 200% 100%;
   animation:
     psp-rainbow-shift 2.2s linear infinite,

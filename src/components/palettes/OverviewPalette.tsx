@@ -26,7 +26,20 @@ export const OverviewPalette: React.FC<OverviewPaletteProps> = ({
   }, [doc?.id]);
 
   useEffect(() => {
-    if (!doc) return;
+    if (!doc) {
+      if (thumbRef.current) {
+        const ctx = thumbRef.current.getContext('2d');
+        ctx?.clearRect(0, 0, thumbRef.current.width, thumbRef.current.height);
+      }
+      if (histRef.current) {
+        const ctx = histRef.current.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#14161a';
+          ctx.fillRect(0, 0, histRef.current.width, histRef.current.height);
+        }
+      }
+      return;
+    }
     const flat = compositeDocument(doc);
 
     if (tab === 'overview' && thumbRef.current) {

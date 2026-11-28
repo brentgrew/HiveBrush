@@ -1,6 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
+  AiProviderConfig,
+  AiProviderId,
   EditorDocument,
+  getAiProviderConfig,
   SwarmAssetInfo,
   SwarmGenerateSize,
   SwarmLoraEntry,
@@ -30,6 +33,14 @@ export interface SwarmProgressState {
 }
 
 export interface SwarmStudioContextValue {
+  // AI Provider & Theme
+  aiProvider: AiProviderId;
+  aiProviderConfig: AiProviderConfig;
+  onAiProviderChange: (id: AiProviderId) => void;
+  aiCloudModel: string;
+  setAiCloudModel: (m: string) => void;
+  onOpenAiSettings: () => void;
+
   // From App
   doc: EditorDocument | null;
   activeTool: ToolId;
@@ -101,6 +112,7 @@ export interface SwarmStudioContextValue {
   handleRunSwarm: () => Promise<void>;
   handleOpenPendingAsNewDoc: () => void;
   handleCommitPendingToCanvas: () => void;
+  handleDiscardPendingSwarm: () => Promise<void>;
 
   // Generation Thumbnail History (Output Folder) & Current Session Batch
   generationHistory: SwarmHistoryEntry[];
@@ -108,6 +120,7 @@ export interface SwarmStudioContextValue {
   historyLoading: boolean;
   refreshOutputHistory: () => Promise<void>;
   openHistoryEntryInWorkspace: (entry: SwarmHistoryEntry) => void;
+  deleteHistoryEntryFromDisk: (entry: SwarmHistoryEntry) => Promise<void>;
   removeHistoryEntry: (id: string) => void;
   clearGenerationHistory: () => void;
   removeBatchEntry: (id: string) => void;
@@ -123,6 +136,9 @@ export function useSwarmStudio(): SwarmStudioContextValue {
 }
 
 interface SwarmStudioProviderProps {
+  aiProvider: AiProviderId;
+  onAiProviderChange: (id: AiProviderId) => void;
+  onOpenAiSettings: () => void;
   doc: EditorDocument | null;
   activeTool: ToolId;
   swarmUrl: string;
@@ -150,6 +166,9 @@ interface SwarmStudioProviderProps {
 }
 
 export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
+  aiProvider,
+  onAiProviderChange,
+  onOpenAiSettings,
   doc,
   activeTool,
   swarmUrl,
@@ -175,11 +194,49 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
   onCommitResult,
   children,
 }) => {
-  const [prompt, setPrompt] = useState('');
-  const [negativePrompt, setNegativePrompt] = useState('blurry, low quality, artifacts, distorted, watermark');
-  const [generateSize, setGenerateSize] = useState<SwarmGenerateSize>(1024);
-  const [featherPx, setFeatherPx] = useState(8);
-  const [asNewLayer, setAsNewLayer] = useState(true);
+  const aiProviderConfig = getAiProviderConfig(aiProvider);
+  const [aiCloudModel, setAiCloudModelState] = useState<string>(() => {
+    return localStorage.getItem(`hivebrush_ai_model_${aiProvider}`) || aiProviderConfig.defaultModel;
+  });
+  useEffect(() => {
+    const saved = localStorage.getItem(`hivebrush_ai_model_${aiProvider}`);
+    setAiCloudModelState(saved || getAiProviderConfig(aiProvider).defaultModel);
+  }, [aiProvider]);
+  const setAiCloudModel = useCallback(
+    (m: string) => {
+      setAiCloudModelState(m);
+      localStorage.setItem(`hivebrush_ai_model_${aiProvider}`, m);
+    },
+    [aiProvider]
+  );
+
+  const readSavedSwarmPrefs = () => {
+    try {
+      const raw = localStorage.getItem('hivebrush_swarm_prefs_v1');
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
+  const initPrefs = useState(readSavedSwarmPrefs)[0];
+
+  const [prompt, setPrompt] = useState<string>(() =>
+    typeof initPrefs.prompt === 'string' ? initPrefs.prompt : ''
+  );
+  const [negativePrompt, setNegativePrompt] = useState<string>(() =>
+    typeof initPrefs.negativePrompt === 'string'
+      ? initPrefs.negativePrompt
+      : 'blurry, low quality, artifacts, distorted, watermark'
+  );
+  const [generateSize, setGenerateSize] = useState<SwarmGenerateSize>(() =>
+    typeof initPrefs.generateSize === 'number' ? (initPrefs.generateSize as SwarmGenerateSize) : 1024
+  );
+  const [featherPx, setFeatherPx] = useState<number>(() =>
+    typeof initPrefs.featherPx === 'number' ? initPrefs.featherPx : 8
+  );
+  const [asNewLayer, setAsNewLayer] = useState<boolean>(() =>
+    typeof initPrefs.asNewLayer === 'boolean' ? initPrefs.asNewLayer : true
+  );
   const [autoApplyInpaint, setAutoApplyInpaintState] = useState<boolean>(() => {
     const saved = localStorage.getItem('hivebrush_swarm_auto_apply');
     return saved === null ? false : saved === 'true';
@@ -189,11 +246,21 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
     localStorage.setItem('hivebrush_swarm_auto_apply', String(v));
   }, []);
 
-  const [initResetToNorm, setInitResetToNorm] = useState(0);
-  const [initNoise, setInitNoise] = useState(0);
-  const [swarmSteps, setSwarmSteps] = useState(50);
-  const [swarmCfg, setSwarmCfg] = useState(7);
-  const [swarmSeed, setSwarmSeed] = useState(-1);
+  const [initResetToNorm, setInitResetToNorm] = useState<number>(() =>
+    typeof initPrefs.initResetToNorm === 'number' ? initPrefs.initResetToNorm : 0
+  );
+  const [initNoise, setInitNoise] = useState<number>(() =>
+    typeof initPrefs.initNoise === 'number' ? initPrefs.initNoise : 0
+  );
+  const [swarmSteps, setSwarmSteps] = useState<number>(() =>
+    typeof initPrefs.swarmSteps === 'number' ? initPrefs.swarmSteps : 50
+  );
+  const [swarmCfg, setSwarmCfg] = useState<number>(() =>
+    typeof initPrefs.swarmCfg === 'number' ? initPrefs.swarmCfg : 7
+  );
+  const [swarmSeed, setSwarmSeed] = useState<number>(() =>
+    typeof initPrefs.swarmSeed === 'number' ? initPrefs.swarmSeed : -1
+  );
   const [swarmSampler, setSwarmSamplerState] = useState<string>(
     () => localStorage.getItem('hivebrush_swarm_sampler') || ''
   );
@@ -210,10 +277,60 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
     localStorage.setItem('hivebrush_swarm_scheduler', v);
   }, []);
 
-  const [swarmOnlyMasked, setSwarmOnlyMasked] = useState(true);
-  const [swarmMaskShrinkGrow, setSwarmMaskShrinkGrow] = useState(30);
-  const [swarmMaskBlur, setSwarmMaskBlur] = useState(4);
-  const [swarmMaskGrow, setSwarmMaskGrow] = useState(0);
+  const [swarmOnlyMasked, setSwarmOnlyMasked] = useState<boolean>(() =>
+    typeof initPrefs.swarmOnlyMasked === 'boolean' ? initPrefs.swarmOnlyMasked : true
+  );
+  const [swarmMaskShrinkGrow, setSwarmMaskShrinkGrow] = useState<number>(() =>
+    typeof initPrefs.swarmMaskShrinkGrow === 'number' ? initPrefs.swarmMaskShrinkGrow : 30
+  );
+  const [swarmMaskBlur, setSwarmMaskBlur] = useState<number>(() =>
+    typeof initPrefs.swarmMaskBlur === 'number' ? initPrefs.swarmMaskBlur : 4
+  );
+  const [swarmMaskGrow, setSwarmMaskGrow] = useState<number>(() =>
+    typeof initPrefs.swarmMaskGrow === 'number' ? initPrefs.swarmMaskGrow : 0
+  );
+
+  // Persist all SwarmUI generation settings across restarts
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'hivebrush_swarm_prefs_v1',
+        JSON.stringify({
+          prompt,
+          negativePrompt,
+          generateSize,
+          featherPx,
+          asNewLayer,
+          initResetToNorm,
+          initNoise,
+          swarmSteps,
+          swarmCfg,
+          swarmSeed,
+          swarmOnlyMasked,
+          swarmMaskShrinkGrow,
+          swarmMaskBlur,
+          swarmMaskGrow,
+        })
+      );
+    } catch {
+      // ignore storage quota
+    }
+  }, [
+    prompt,
+    negativePrompt,
+    generateSize,
+    featherPx,
+    asNewLayer,
+    initResetToNorm,
+    initNoise,
+    swarmSteps,
+    swarmCfg,
+    swarmSeed,
+    swarmOnlyMasked,
+    swarmMaskShrinkGrow,
+    swarmMaskBlur,
+    swarmMaskGrow,
+  ]);
 
   const [swarmRefreshing, setSwarmRefreshing] = useState(false);
   const [swarmAttemptedLoad, setSwarmAttemptedLoad] = useState(false);
@@ -380,8 +497,11 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
             savedImagePath: result.savedImagePath,
           };
           setSessionBatch((prev) => [entry, ...prev].slice(0, 150));
-          setGenerationHistory((prev) => [entry, ...prev].slice(0, 150));
-          void refreshOutputHistory();
+          if (window.hivebrushAPI?.swarmListOutputHistory) {
+            void refreshOutputHistory();
+          } else {
+            setGenerationHistory((prev) => [entry, ...prev].slice(0, 150));
+          }
         }
 
         if (modeAtRun === 'inpaint' && autoApplyInpaint) {
@@ -450,11 +570,24 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
     if (!canvas) return;
     onCommitResult({
       canvas,
-      asNewLayer: pendingSwarm.mode === 'generate' ? true : asNewLayer,
+      asNewLayer: false,
       promptLabel: prompt.trim() || pendingSwarm.mode,
     });
     setPendingSwarm(null);
-  }, [pendingSwarm, asNewLayer, prompt, onCommitResult]);
+  }, [pendingSwarm, prompt, onCommitResult]);
+
+  const handleDiscardPendingSwarm = useCallback(async () => {
+    const savedPath = pendingSwarm?.output.savedImagePath;
+    setPendingSwarm(null);
+    if (savedPath && window.hivebrushAPI?.swarmDeleteOutputImage) {
+      // Convert SwarmUI View/local/HiveBrush/... path to disk path on X:\SwarmUI\Output\...
+      const rel = savedPath.replace(/^\/+/, '').replace(/^View\//i, '').replace(/\//g, '\\');
+      const fullDiskPath = `X:\\SwarmUI\\Output\\${rel}`;
+      await window.hivebrushAPI.swarmDeleteOutputImage(fullDiskPath).catch(() => {});
+      setSessionBatch((prev) => prev.filter((e) => e.savedImagePath !== savedPath && e.filePath !== fullDiskPath));
+      void refreshOutputHistory();
+    }
+  }, [pendingSwarm, refreshOutputHistory]);
 
   const openHistoryEntryInWorkspace = useCallback(
     (entry: SwarmHistoryEntry) => {
@@ -476,6 +609,15 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
     setGenerationHistory((prev) => prev.filter((e) => e.id !== id));
   }, []);
 
+  const deleteHistoryEntryFromDisk = useCallback(async (entry: SwarmHistoryEntry) => {
+    if (entry.filePath && window.hivebrushAPI?.swarmDeleteOutputImage) {
+      const res = await window.hivebrushAPI.swarmDeleteOutputImage(entry.filePath);
+      if (!res.ok) return;
+    }
+    setGenerationHistory((prev) => prev.filter((e) => e.id !== entry.id));
+    setSessionBatch((prev) => prev.filter((e) => e.filePath !== entry.filePath && e.id !== entry.id));
+  }, []);
+
   const clearGenerationHistory = useCallback(() => {
     setGenerationHistory([]);
   }, []);
@@ -493,6 +635,12 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
   return (
     <SwarmStudioContext.Provider
       value={{
+        aiProvider,
+        aiProviderConfig,
+        onAiProviderChange,
+        aiCloudModel,
+        setAiCloudModel,
+        onOpenAiSettings,
         doc,
         activeTool,
         swarmUrl,
@@ -559,11 +707,13 @@ export const SwarmStudioProvider: React.FC<SwarmStudioProviderProps> = ({
         handleRunSwarm,
         handleOpenPendingAsNewDoc,
         handleCommitPendingToCanvas,
+        handleDiscardPendingSwarm,
         generationHistory,
         sessionBatch,
         historyLoading,
         refreshOutputHistory,
         openHistoryEntryInWorkspace,
+        deleteHistoryEntryFromDisk,
         removeHistoryEntry,
         clearGenerationHistory,
         removeBatchEntry,

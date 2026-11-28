@@ -174,6 +174,7 @@ export interface ToolSettings {
   // AI Mask Brush
   aiMaskMode: 'paint' | 'erase';
   aiMaskSize: number;
+  aiMaskOpacity: number; // 10..100 (% visual overlay opacity)
 }
 
 export type MaterialStyleType = 'color' | 'gradient' | 'pattern' | 'none';
@@ -307,6 +308,149 @@ export interface EditorDocument {
 
 export type SwarmMode = 'generate' | 'inpaint';
 
+export type AiProviderId =
+  | 'swarm'
+  | 'gemini'
+  | 'openai'
+  | 'grok'
+  | 'stability'
+  | 'flux'
+  | 'comfyui';
+
+export interface AiProviderConfig {
+  id: AiProviderId;
+  label: string;
+  shortLabel: string;
+  isLocal: boolean;
+  hasModelsLoras: boolean;
+  hasGenerationSettings: boolean;
+  defaultModel: string;
+  models: string[];
+  gradStart: string;
+  gradMid: string;
+  gradEnd: string;
+  glowColor: string;
+  coreColor: string;
+  apiKeyPlaceholder?: string;
+}
+
+export const AI_PROVIDERS: AiProviderConfig[] = [
+  {
+    id: 'swarm',
+    label: 'SwarmUI (Local)',
+    shortLabel: 'SwarmUI',
+    isLocal: true,
+    hasModelsLoras: true,
+    hasGenerationSettings: true,
+    defaultModel: '',
+    models: [],
+    gradStart: '#4b1a8a',
+    gradMid: '#7a28cb',
+    gradEnd: '#9d5df0',
+    glowColor: '#b77dff',
+    coreColor: '#e2c4ff',
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini (Nano Banana / Imagen)',
+    shortLabel: 'Gemini',
+    isLocal: false,
+    hasModelsLoras: false,
+    hasGenerationSettings: false,
+    defaultModel: 'gemini-2.5-flash-image',
+    models: ['gemini-2.5-flash-image', 'gemini-3-pro-image-preview', 'imagen-3.0-generate-002'],
+    gradStart: '#0d47a1',
+    gradMid: '#1a73e8',
+    gradEnd: '#4fc3f7',
+    glowColor: '#64b5f6',
+    coreColor: '#e1f5fe',
+    apiKeyPlaceholder: 'AIza...',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI (GPT Image / DALL-E 3)',
+    shortLabel: 'OpenAI',
+    isLocal: false,
+    hasModelsLoras: false,
+    hasGenerationSettings: false,
+    defaultModel: 'gpt-image-1',
+    models: ['gpt-image-1', 'dall-e-3', 'dall-e-2'],
+    gradStart: '#065f46',
+    gradMid: '#10a37f',
+    gradEnd: '#34d399',
+    glowColor: '#6ee7b7',
+    coreColor: '#d1fae5',
+    apiKeyPlaceholder: 'sk-...',
+  },
+  {
+    id: 'grok',
+    label: 'xAI Grok (Aurora)',
+    shortLabel: 'Grok',
+    isLocal: false,
+    hasModelsLoras: false,
+    hasGenerationSettings: false,
+    defaultModel: 'grok-2-image',
+    models: ['grok-2-image'],
+    gradStart: '#92400e',
+    gradMid: '#d97706',
+    gradEnd: '#fbbf24',
+    glowColor: '#fcd34d',
+    coreColor: '#fef3c7',
+    apiKeyPlaceholder: 'xai-...',
+  },
+  {
+    id: 'stability',
+    label: 'Stability AI (SD3.5 / Ultra)',
+    shortLabel: 'Stability',
+    isLocal: false,
+    hasModelsLoras: false,
+    hasGenerationSettings: false,
+    defaultModel: 'sd3.5-large',
+    models: ['sd3.5-large', 'sd3.5-medium', 'stable-image-ultra', 'stable-image-core'],
+    gradStart: '#881337',
+    gradMid: '#e11d48',
+    gradEnd: '#fb7185',
+    glowColor: '#fda4af',
+    coreColor: '#ffe4e6',
+    apiKeyPlaceholder: 'sk-...',
+  },
+  {
+    id: 'flux',
+    label: 'Black Forest Labs (FLUX)',
+    shortLabel: 'FLUX',
+    isLocal: false,
+    hasModelsLoras: false,
+    hasGenerationSettings: false,
+    defaultModel: 'flux-pro-1.1',
+    models: ['flux-pro-1.1', 'flux-pro-1.1-ultra', 'flux-dev', 'flux-kontext-pro'],
+    gradStart: '#1e3a8a',
+    gradMid: '#0284c7',
+    gradEnd: '#38bdf8',
+    glowColor: '#7dd3fc',
+    coreColor: '#e0f2fe',
+    apiKeyPlaceholder: 'bfl-...',
+  },
+  {
+    id: 'comfyui',
+    label: 'ComfyUI (Local)',
+    shortLabel: 'ComfyUI',
+    isLocal: true,
+    hasModelsLoras: true,
+    hasGenerationSettings: true,
+    defaultModel: 'default',
+    models: ['default'],
+    gradStart: '#701a75',
+    gradMid: '#c026d3',
+    gradEnd: '#e879f9',
+    glowColor: '#f0abfc',
+    coreColor: '#fae8ff',
+  },
+];
+
+export function getAiProviderConfig(id: AiProviderId): AiProviderConfig {
+  return AI_PROVIDERS.find((p) => p.id === id) || AI_PROVIDERS[0];
+}
+
 export const SWARM_SAMPLERS: { value: string; label: string }[] = [
   { value: '', label: 'Model Default (Auto)' },
   { value: 'euler', label: 'Euler' },
@@ -367,6 +511,18 @@ export interface SwarmAssetInfo {
   triggerPhrase: string;
   description: string;
   loaded: boolean;
+}
+
+export interface SwarmExtraFolder {
+  path: string;
+  type: 'models' | 'loras';
+  enabled: boolean;
+}
+
+export function getSwarmAssetFolder(assetName: string): string {
+  const normalized = (assetName || '').replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx > 0 ? normalized.slice(0, idx) : '(Root)';
 }
 
 export interface SwarmLoraEntry {
@@ -445,6 +601,7 @@ export interface ActiveModalState {
     | 'convolution'
     | 'export'
     | 'swarm-settings'
+    | 'ai-provider-settings'
     | 'text-input'
     | 'selection-modify'
     | 'shortcuts'

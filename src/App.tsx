@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Settings, Sparkles } from 'lucide-react';
 import {
   ActiveModalState,
@@ -11,7 +11,11 @@ import {
   MaterialState,
   PaletteModuleId,
   PaletteModuleLayout,
+  AiProviderId,
+  getAiProviderConfig,
   SwarmAssetInfo,
+  SwarmExtraFolder,
+  getSwarmAssetFolder,
   SwarmLoraEntry,
   SwarmMode,
   ThemeId,
@@ -95,6 +99,7 @@ import {
   LevelsModal,
 } from './components/modals/LevelsCurvesModals';
 import {
+  AiProviderSettingsModal,
   CanvasSizeModal,
   ExportModal,
   FreeRotateModal,
@@ -161,6 +166,7 @@ const DEFAULT_TOOL_SETTINGS: ToolSettings = {
   cropAspect: 'free',
   aiMaskMode: 'paint',
   aiMaskSize: 42,
+  aiMaskOpacity: 75,
 };
 
 const DEFAULT_MATERIALS: MaterialState = {
@@ -297,12 +303,44 @@ export const App: React.FC = () => {
   });
   const [activeTool, setActiveTool] = useState<ToolId>('brush');
   const dropperReturnToolRef = useRef<ToolId | null>(null);
-  const [toolSettings, setToolSettings] = useState<ToolSettings>(DEFAULT_TOOL_SETTINGS);
-  const [materials, setMaterials] = useState<MaterialState>(DEFAULT_MATERIALS);
+  const [toolSettings, setToolSettings] = useState<ToolSettings>(() => {
+    try {
+      const raw = localStorage.getItem('hivebrush_tool_settings_v1');
+      if (raw) return { ...DEFAULT_TOOL_SETTINGS, ...(JSON.parse(raw) as Partial<ToolSettings>) };
+    } catch {
+      // ignore
+    }
+    return DEFAULT_TOOL_SETTINGS;
+  });
+  const [materials, setMaterials] = useState<MaterialState>(() => {
+    try {
+      const raw = localStorage.getItem('hivebrush_materials_v1');
+      if (raw) return { ...DEFAULT_MATERIALS, ...(JSON.parse(raw) as Partial<MaterialState>) };
+    } catch {
+      // ignore
+    }
+    return DEFAULT_MATERIALS;
+  });
   const [showRulers, setShowRulers] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
   const [gridSize] = useState(32);
   const [windowMode, setWindowMode] = useState<'mdi' | 'tabbed'>('mdi');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('hivebrush_tool_settings_v1', JSON.stringify(toolSettings));
+    } catch {
+      // ignore
+    }
+  }, [toolSettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('hivebrush_materials_v1', JSON.stringify(materials));
+    } catch {
+      // ignore
+    }
+  }, [materials]);
 
   const initialLayoutRef = useRef(loadSavedWorkspaceLayout());
   const [paletteLayouts, setPaletteLayouts] = useState<Record<PaletteModuleId, PaletteModuleLayout>>(
@@ -356,9 +394,170 @@ export const App: React.FC = () => {
       return [];
     }
   });
+  const [aiProvider, setAiProviderState] = useState<AiProviderId>(() => {
+    return (localStorage.getItem('hivebrush_ai_provider_v1') as AiProviderId) || 'swarm';
+  });
+  const aiProviderConfig = useMemo(() => getAiProviderConfig(aiProvider), [aiProvider]);
+  const aiProviderRef = useRef<AiProviderId>(aiProvider);
+  aiProviderRef.current = aiProvider;
+
+  // Persist which AI windows are open for each AI provider
+  useEffect(() => {
+    const AI_IDS: PaletteModuleId[] = [
+      'aiStudio',
+      'prompterVault',
+      'swarmSettings',
+      'swarmModels',
+      'swarmBatch',
+      'swarmHistory',
+    ];
+    try {
+      const raw = localStorage.getItem('hivebrush_ai_windows_per_provider_v1');
+      const map: Record<string, Partial<Record<PaletteModuleId, boolean>>> = raw ? JSON.parse(raw) : {};
+      const snap: Partial<Record<PaletteModuleId, boolean>> = {};
+      for (const id of AI_IDS) {
+        snap[id] = paletteLayouts[id].visible;
+      }
+      map[aiProvider] = snap;
+      localStorage.setItem('hivebrush_ai_windows_per_provider_v1', JSON.stringify(map));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [aiProvider, paletteLayouts]);
+
+  const handleAiProviderChange = useCallback((nextId: AiProviderId) => {
+    const prevId = aiProviderRef.current;
+    const AI_IDS: PaletteModuleId[] = [
+      'aiStudio',
+      'prompterVault',
+      'swarmSettings',
+      'swarmModels',
+      'swarmBatch',
+      'swarmHistory',
+    ];
+    let savedForNext: Partial<Record<PaletteModuleId, boolean>> | undefined;
+    try {
+      const raw = localStorage.getItem('hivebrush_ai_windows_per_provider_v1');
+      const map: Record<string, Partial<Record<PaletteModuleId, boolean>>> = raw ? JSON.parse(raw) : {};
+      savedForNext = map[nextId];
+      // Snapshot current provider before switching
+      setPaletteLayouts((prev) => {
+        const prevSnap: Partial<Record<PaletteModuleId, boolean>> = {};
+        for (const id of AI_IDS) prevSnap[id] = prev[id].visible;
+        map[prevId] = prevSnap;
+        try {
+          localStorage.setItem('hivebrush_ai_windows_per_provider_v1', JSON.stringify(map));
+        } catch {
+          // ignore
+        }
+        const cfg = getAiProviderConfig(nextId);
+        const next = { ...prev };
+        for (const id of AI_IDS) {
+          let vis = savedForNext && typeof savedForNext[id] === 'boolean' ? savedForNext[id]! : prev[id].visible;
+          if (id === 'swarmSettings' && !cfg.hasGenerationSettings) vis = false;
+          if (id === 'swarmModels' && !cfg.hasModelsLoras) vis = false;
+          next[id] = { ...prev[id], visible: vis };
+        }
+        return next;
+      });
+    } catch {
+      const cfg = getAiProviderConfig(nextId);
+      setPaletteLayouts((prev) => ({
+        ...prev,
+        swarmSettings: cfg.hasGenerationSettings ? prev.swarmSettings : { ...prev.swarmSettings, visible: false },
+        swarmModels: cfg.hasModelsLoras ? prev.swarmModels : { ...prev.swarmModels, visible: false },
+      }));
+    }
+    setAiProviderState(nextId);
+    localStorage.setItem('hivebrush_ai_provider_v1', nextId);
+  }, []);
+
   const [swarmAvailableModels, setSwarmAvailableModels] = useState<SwarmAssetInfo[]>([]);
   const [swarmAvailableLoras, setSwarmAvailableLoras] = useState<SwarmAssetInfo[]>([]);
+  const [swarmExtraScannedModels, setSwarmExtraScannedModels] = useState<SwarmAssetInfo[]>([]);
+  const [swarmExtraScannedLoras, setSwarmExtraScannedLoras] = useState<SwarmAssetInfo[]>([]);
+  const [swarmExcludedModels, setSwarmExcludedModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('hivebrush_swarm_visibility_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { excludedModels?: string[] };
+        if (Array.isArray(parsed.excludedModels)) return parsed.excludedModels;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [swarmExcludedLoraFolders, setSwarmExcludedLoraFolders] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('hivebrush_swarm_visibility_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { excludedLoraFolders?: string[] };
+        if (Array.isArray(parsed.excludedLoraFolders)) return parsed.excludedLoraFolders;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [swarmExtraFolders, setSwarmExtraFolders] = useState<SwarmExtraFolder[]>(() => {
+    try {
+      const raw = localStorage.getItem('hivebrush_swarm_visibility_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { extraFolders?: SwarmExtraFolder[] };
+        if (Array.isArray(parsed.extraFolders)) return parsed.extraFolders;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
   const [swarmVersion, setSwarmVersion] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!window.hivebrushAPI?.swarmScanExtraFolders || swarmExtraFolders.length === 0) {
+      setSwarmExtraScannedModels([]);
+      setSwarmExtraScannedLoras([]);
+      return;
+    }
+    window.hivebrushAPI
+      .swarmScanExtraFolders(swarmExtraFolders)
+      .then((res) => {
+        if (cancelled || !res?.ok) return;
+        setSwarmExtraScannedModels(res.models || []);
+        setSwarmExtraScannedLoras(res.loras || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [swarmExtraFolders]);
+
+  const visibleSwarmModels = useMemo(() => {
+    const excluded = new Set(swarmExcludedModels);
+    const seen = new Set<string>();
+    const out: SwarmAssetInfo[] = [];
+    for (const m of [...swarmAvailableModels, ...swarmExtraScannedModels]) {
+      if (excluded.has(m.name) || seen.has(m.name)) continue;
+      seen.add(m.name);
+      out.push(m);
+    }
+    return out;
+  }, [swarmAvailableModels, swarmExtraScannedModels, swarmExcludedModels]);
+
+  const visibleSwarmLoras = useMemo(() => {
+    const excludedFolders = new Set(swarmExcludedLoraFolders);
+    const seen = new Set<string>();
+    const out: SwarmAssetInfo[] = [];
+    for (const l of [...swarmAvailableLoras, ...swarmExtraScannedLoras]) {
+      const folder = getSwarmAssetFolder(l.name);
+      if (excludedFolders.has(folder) || seen.has(l.name)) continue;
+      seen.add(l.name);
+      out.push(l);
+    }
+    return out;
+  }, [swarmAvailableLoras, swarmExtraScannedLoras, swarmExcludedLoraFolders]);
 
   const [objectOverlayEnabled, setObjectOverlayEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem('hivebrush_object_overlay');
@@ -389,11 +588,15 @@ export const App: React.FC = () => {
     }
   }, [activeDocId, documents]);
 
+  const electronSettingsLoadedRef = useRef(false);
+
   // Apply theme to root document
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('hivebrush_theme', theme);
-    window.hivebrushAPI?.saveSettings({ theme }).catch(() => {});
+    if (electronSettingsLoadedRef.current) {
+      window.hivebrushAPI?.saveSettings({ theme }).catch(() => {});
+    }
   }, [theme]);
 
   // Load persisted Electron settings on mount
@@ -401,10 +604,17 @@ export const App: React.FC = () => {
     window.hivebrushAPI
       ?.loadSettings()
       .then((s) => {
-        if (s.theme) setTheme(s.theme as ThemeId);
+        electronSettingsLoadedRef.current = true;
+        if (s.theme) {
+          setTheme(s.theme as ThemeId);
+          localStorage.setItem('hivebrush_theme', s.theme);
+        }
         if (s.swarmUrl) setSwarmUrl(s.swarmUrl);
         if (s.swarmToken) setSwarmToken(s.swarmToken);
         if (s.swarmModel) setSwarmModel(s.swarmModel);
+        if (Array.isArray(s.swarmExcludedModels)) setSwarmExcludedModels(s.swarmExcludedModels);
+        if (Array.isArray(s.swarmExcludedLoraFolders)) setSwarmExcludedLoraFolders(s.swarmExcludedLoraFolders);
+        if (Array.isArray(s.swarmExtraFolders)) setSwarmExtraFolders(s.swarmExtraFolders);
         if (s.showRulers !== undefined) setShowRulers(s.showRulers);
         if (s.showGrid !== undefined) setShowGrid(s.showGrid);
         if (s.windowMode) setWindowMode(s.windowMode);
@@ -413,7 +623,9 @@ export const App: React.FC = () => {
           window.hivebrushAPI?.saveSettings({ hasLaunchedBefore: true }).catch(() => {});
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        electronSettingsLoadedRef.current = true;
+      });
   }, []);
 
   const flashStatus = useCallback((msg: string) => {
@@ -1346,11 +1558,14 @@ export const App: React.FC = () => {
         }
         return next;
       }),
-    onTogglePaletteModule: (id) =>
+    onTogglePaletteModule: (id) => {
+      if (id === 'swarmSettings' && !aiProviderConfig.hasGenerationSettings) return;
+      if (id === 'swarmModels' && !aiProviderConfig.hasModelsLoras) return;
       setPaletteLayouts((prev) => ({
         ...prev,
         [id]: { ...prev[id], visible: !prev[id].visible },
-      })),
+      }));
+    },
     onToggleBar: (bar) => setBars((prev) => ({ ...prev, [bar]: !prev[bar] })),
     onToggleLayoutLock: () =>
       setLayoutLocked((locked) => {
@@ -1363,6 +1578,14 @@ export const App: React.FC = () => {
       setPaletteLayouts((prev) => {
         const next = { ...prev };
         (Object.keys(next) as PaletteModuleId[]).forEach((id) => {
+          if (id === 'swarmSettings' && !aiProviderConfig.hasGenerationSettings) {
+            next[id] = { ...next[id], visible: false };
+            return;
+          }
+          if (id === 'swarmModels' && !aiProviderConfig.hasModelsLoras) {
+            next[id] = { ...next[id], visible: false };
+            return;
+          }
           next[id] = { ...next[id], visible: true, collapsed: false };
         });
         return next;
@@ -1661,6 +1884,13 @@ export const App: React.FC = () => {
       flashStatus(`SwarmUI Inpaint Studio ready (${mode})`);
     },
     onOpenSwarmSettings: () => setModal({ type: 'swarm-settings' }),
+    onOpenAiProviderSettings: (providerId) => {
+      if (providerId === 'swarm') {
+        setModal({ type: 'swarm-settings' });
+      } else {
+        setModal({ type: 'ai-provider-settings', payload: { providerId } });
+      }
+    },
     onSelectDoc: selectDoc,
     onOpenShortcuts: () => setModal({ type: 'shortcuts' }),
     onOpenAbout: () => setModal({ type: 'about' }),
@@ -1993,18 +2223,27 @@ export const App: React.FC = () => {
     let icon: React.ReactNode | undefined;
     let extraHeaderButtons: React.ReactNode | undefined;
 
+    const aiHeaderStyle: React.CSSProperties = {
+      background: `linear-gradient(90deg, ${aiProviderConfig.gradStart}, ${aiProviderConfig.gradEnd})`,
+      color: '#ffffff',
+    };
+
     if (id === 'aiStudio') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      headerStyle = aiHeaderStyle;
       icon = <Sparkles size={11} style={{ flexShrink: 0 }} />;
       extraHeaderButtons = (
         <button
           type="button"
           className="psp-win-btn"
           style={{ width: 15, height: 14 }}
-          title="SwarmUI Server Settings"
+          title="AI & SwarmUI Settings"
           onClick={(e) => {
             e.stopPropagation();
-            setModal({ type: 'swarm-settings' });
+            if (aiProvider === 'swarm') {
+              setModal({ type: 'swarm-settings' });
+            } else {
+              setModal({ type: 'ai-provider-settings', payload: { providerId: aiProvider } });
+            }
           }}
         >
           <Settings size={10} />
@@ -2012,7 +2251,7 @@ export const App: React.FC = () => {
       );
       body = <SwarmPrompterPalette />;
     } else if (id === 'prompterVault') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      headerStyle = aiHeaderStyle;
       icon = (
         <img
           src={prompterIconUrl}
@@ -2022,19 +2261,21 @@ export const App: React.FC = () => {
       );
       body = <PrompterVaultPalette />;
     } else if (id === 'swarmSettings') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      if (!aiProviderConfig.hasGenerationSettings) return null;
+      headerStyle = aiHeaderStyle;
       icon = <Sparkles size={11} style={{ flexShrink: 0 }} />;
       body = <SwarmSettingsPalette />;
     } else if (id === 'swarmModels') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      if (!aiProviderConfig.hasModelsLoras) return null;
+      headerStyle = aiHeaderStyle;
       icon = <Sparkles size={11} style={{ flexShrink: 0 }} />;
       body = <SwarmModelsPalette />;
     } else if (id === 'swarmBatch') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      headerStyle = aiHeaderStyle;
       icon = <Sparkles size={11} style={{ flexShrink: 0 }} />;
       body = <SwarmBatchPalette />;
     } else if (id === 'swarmHistory') {
-      headerStyle = { background: 'linear-gradient(90deg, #4b1a8a, #9d5df0)', color: '#ffffff' };
+      headerStyle = aiHeaderStyle;
       icon = <Sparkles size={11} style={{ flexShrink: 0 }} />;
       body = <SwarmHistoryPalette />;
     } else if (id === 'materials') {
@@ -2379,6 +2620,7 @@ export const App: React.FC = () => {
           activeDoc={activeDoc}
           cropBox={cropBox}
           onChange={(partial) => setToolSettings((s) => ({ ...s, ...partial }))}
+          onCropBoxChange={setCropBox}
           onApplyCrop={() => cropBox && applyCropRect(cropBox)}
           onCancelCrop={() => setCropBox(null)}
           onSelectNone={menuHandlers.onSelectNone}
@@ -2472,6 +2714,15 @@ export const App: React.FC = () => {
 
   return (
     <SwarmStudioProvider
+      aiProvider={aiProvider}
+      onAiProviderChange={handleAiProviderChange}
+      onOpenAiSettings={() => {
+        if (aiProvider === 'swarm') {
+          setModal({ type: 'swarm-settings' });
+        } else {
+          setModal({ type: 'ai-provider-settings', payload: { providerId: aiProvider } });
+        }
+      }}
       doc={activeDoc}
       activeTool={activeTool}
       swarmUrl={swarmUrl}
@@ -2480,8 +2731,8 @@ export const App: React.FC = () => {
       swarmCreativity={swarmCreativity}
       swarmModel={swarmModel}
       swarmLoras={swarmLoras}
-      swarmAvailableModels={swarmAvailableModels}
-      swarmAvailableLoras={swarmAvailableLoras}
+      swarmAvailableModels={visibleSwarmModels}
+      swarmAvailableLoras={visibleSwarmLoras}
       swarmVersion={swarmVersion}
       onSwarmModeChange={setSwarmMode}
       onSwarmCreativityChange={handleSwarmCreativityChange}
@@ -2560,19 +2811,38 @@ export const App: React.FC = () => {
         if (!activeDoc) return;
         if (asNewLayer) {
           commitDocMutation(`SwarmUI (${promptLabel.slice(0, 22)})`, (doc) => {
-            const layer: Layer = {
-              ...createLayer(doc.width, doc.height, `SwarmUI: ${promptLabel.slice(0, 18)}`),
-              canvas,
-            };
-            doc.layers.push(layer);
-            doc.activeLayerId = layer.id;
+            const existingIdx = doc.layers.findIndex((l) => l.name === 'Generated');
+            if (existingIdx >= 0) {
+              const existing = doc.layers[existingIdx];
+              existing.canvas = canvas;
+              existing.x = 0;
+              existing.y = 0;
+              existing.visible = true;
+              existing.opacity = 1;
+              doc.activeLayerId = existing.id;
+            } else {
+              const layer: Layer = {
+                ...createLayer(doc.width, doc.height, 'Generated'),
+                canvas,
+              };
+              const maskIdx = doc.layers.findIndex((l) => l.name === 'Mask');
+              if (maskIdx >= 0) {
+                doc.layers.splice(maskIdx, 0, layer);
+              } else {
+                doc.layers.push(layer);
+              }
+              doc.activeLayerId = layer.id;
+            }
             doc.aiMask = null;
           });
         } else {
-          commitDocMutation(`SwarmUI (${promptLabel.slice(0, 22)})`, (doc) => {
-            const l = doc.layers.find((x) => x.id === doc.activeLayerId);
-            if (!l) return;
-            l.canvas.getContext('2d')!.drawImage(canvas, -l.x, -l.y);
+          commitDocMutation(`Apply Generated (${promptLabel.slice(0, 22)})`, (doc) => {
+            const bg = doc.layers.find((x) => x.name === 'Background') || doc.layers[0];
+            if (bg) {
+              bg.canvas.getContext('2d')!.drawImage(canvas, -bg.x, -bg.y);
+              doc.activeLayerId = bg.id;
+            }
+            doc.layers = doc.layers.filter((x) => x.name !== 'Generated');
             doc.aiMask = null;
           });
         }
@@ -2597,8 +2867,15 @@ export const App: React.FC = () => {
         docName={activeDoc?.name || null}
         docDirty={Boolean(activeDoc?.dirty)}
         theme={theme}
+        aiProviderConfig={aiProviderConfig}
         swarmConnected={swarmAvailableModels.length > 0}
-        onOpenSwarmSettings={() => setModal({ type: 'swarm-settings' })}
+        onOpenSwarmSettings={() => {
+          if (aiProvider === 'swarm') {
+            setModal({ type: 'swarm-settings' });
+          } else {
+            setModal({ type: 'ai-provider-settings', payload: { providerId: aiProvider } });
+          }
+        }}
         onRequestClose={requestAppExit}
       />
 
@@ -2607,6 +2884,7 @@ export const App: React.FC = () => {
         activeDoc={activeDoc}
         documents={documents}
         theme={theme}
+        aiProviderConfig={aiProviderConfig}
         showRulers={showRulers}
         showGrid={showGrid}
         objectOverlayEnabled={objectOverlayEnabled}
@@ -2654,6 +2932,7 @@ export const App: React.FC = () => {
               windowMode={windowMode}
               renderVersion={renderVersion}
               activeTool={activeTool}
+              aiProviderConfig={aiProviderConfig}
               settings={toolSettings}
               materials={materials}
               showRulers={showRulers}
@@ -2921,11 +3200,27 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal.type === 'ai-provider-settings' && (
+        <AiProviderSettingsModal
+          providerId={(modal.payload?.providerId as AiProviderId) || aiProvider}
+          onSave={({ providerId }) => {
+            setModal({ type: 'none' });
+            flashStatus(`${getAiProviderConfig(providerId).shortLabel} settings saved`);
+          }}
+          onClose={() => setModal({ type: 'none' })}
+        />
+      )}
+
       {modal.type === 'swarm-settings' && (
         <SwarmSettingsModal
           swarmUrl={swarmUrl}
           swarmToken={swarmToken}
           swarmModel={swarmModel}
+          initialModels={swarmAvailableModels}
+          initialLoras={swarmAvailableLoras}
+          initialExcludedModels={swarmExcludedModels}
+          initialExcludedLoraFolders={swarmExcludedLoraFolders}
+          initialExtraFolders={swarmExtraFolders}
           onSave={(saved) => {
             setSwarmUrl(saved.swarmUrl);
             setSwarmToken(saved.swarmToken);
@@ -2933,16 +3228,30 @@ export const App: React.FC = () => {
             if (saved.swarmModels) setSwarmAvailableModels(saved.swarmModels);
             if (saved.swarmLoras) setSwarmAvailableLoras(saved.swarmLoras);
             if (saved.swarmVersion) setSwarmVersion(saved.swarmVersion);
+            setSwarmExcludedModels(saved.excludedModels);
+            setSwarmExcludedLoraFolders(saved.excludedLoraFolders);
+            setSwarmExtraFolders(saved.extraFolders);
 
             localStorage.setItem('hivebrush_swarm_url', saved.swarmUrl);
             localStorage.setItem('hivebrush_swarm_token', saved.swarmToken);
             if (saved.swarmModel) localStorage.setItem('hivebrush_swarm_model', saved.swarmModel);
+            localStorage.setItem(
+              'hivebrush_swarm_visibility_v1',
+              JSON.stringify({
+                excludedModels: saved.excludedModels,
+                excludedLoraFolders: saved.excludedLoraFolders,
+                extraFolders: saved.extraFolders,
+              })
+            );
 
             window.hivebrushAPI
               ?.saveSettings({
                 swarmUrl: saved.swarmUrl,
                 swarmToken: saved.swarmToken,
                 swarmModel: saved.swarmModel || swarmModel,
+                swarmExcludedModels: saved.excludedModels,
+                swarmExcludedLoraFolders: saved.excludedLoraFolders,
+                swarmExtraFolders: saved.extraFolders,
               })
               .catch(() => {});
             setModal({ type: 'none' });

@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { ThemeId, THEMES } from '../types/editor';
+import { AiProviderConfig, ThemeId, THEMES } from '../types/editor';
 import hiveBrushLogoUrl from '../assets/hivebrush-logo.png';
 
 interface TitleBarProps {
   docName: string | null;
   docDirty: boolean;
   theme: ThemeId;
+  aiProviderConfig: AiProviderConfig;
   swarmConnected: boolean;
   onOpenSwarmSettings: () => void;
   onRequestClose: () => void;
@@ -15,6 +16,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   docName,
   docDirty,
   theme,
+  aiProviderConfig,
   swarmConnected,
   onOpenSwarmSettings,
   onRequestClose,
@@ -56,7 +58,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         <button
           type="button"
           onClick={onOpenSwarmSettings}
-          title={swarmConnected ? 'SwarmUI Connected — click for settings' : 'Configure SwarmUI Server Connection'}
+          title={
+            aiProviderConfig.id === 'swarm'
+              ? swarmConnected
+                ? 'SwarmUI Connected — click for settings'
+                : 'Configure SwarmUI Server Connection'
+              : `${aiProviderConfig.label} — click for settings`
+          }
           style={{
             height: 16,
             padding: '0 6px',
@@ -67,12 +75,21 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            background: swarmConnected ? '#6a22b5' : 'rgba(0,0,0,0.34)',
+            background:
+              aiProviderConfig.id !== 'swarm' || swarmConnected
+                ? `linear-gradient(90deg, ${aiProviderConfig.gradStart}, ${aiProviderConfig.gradEnd})`
+                : 'rgba(0,0,0,0.34)',
             color: '#ffffff',
             border: '1px solid rgba(255,255,255,0.45)',
           }}
         >
-          <span>{swarmConnected ? '● SwarmUI Ready' : '○ SwarmUI Setup'}</span>
+          <span>
+            {aiProviderConfig.id === 'swarm'
+              ? swarmConnected
+                ? '● SwarmUI Ready'
+                : '○ SwarmUI Setup'
+              : `● ${aiProviderConfig.shortLabel}`}
+          </span>
         </button>
 
         <span

@@ -44,7 +44,7 @@ export function traceMaskContours(
     const gRow = gy * gw;
     for (let gx = 0; gx < gw; gx++) {
       const px = Math.min(width - 1, (gx + gx0) * step);
-      grid[gRow + gx] = mask[mRow + px] >= 128 ? 1 : 0;
+      grid[gRow + gx] = mask[mRow + px] > 0 ? 1 : 0;
     }
   }
 

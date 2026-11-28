@@ -22,6 +22,12 @@ export interface SwarmAssetInfo {
   loaded: boolean;
 }
 
+export interface SwarmExtraFolder {
+  path: string;
+  type: 'models' | 'loras';
+  enabled: boolean;
+}
+
 export interface HiveBrushBridgeAPI {
   isElectron: boolean;
   minimize: () => Promise<void>;
@@ -49,6 +55,9 @@ export interface HiveBrushBridgeAPI {
     swarmUrl: string;
     swarmToken: string;
     swarmModel: string;
+    swarmExcludedModels?: string[];
+    swarmExcludedLoraFolders?: string[];
+    swarmExtraFolders?: SwarmExtraFolder[];
     showRulers: boolean;
     showGrid: boolean;
     gridSize: number;
@@ -61,12 +70,21 @@ export interface HiveBrushBridgeAPI {
     swarmUrl?: string;
     swarmToken?: string;
     swarmModel?: string;
+    swarmExcludedModels?: string[];
+    swarmExcludedLoraFolders?: string[];
+    swarmExtraFolders?: SwarmExtraFolder[];
     showRulers?: boolean;
     showGrid?: boolean;
     gridSize?: number;
     windowMode?: 'tabbed' | 'mdi';
     hasLaunchedBefore?: boolean;
   }) => Promise<{ ok: boolean }>;
+  selectFolderDialog: (title?: string) => Promise<string | null>;
+  swarmScanExtraFolders: (folders: SwarmExtraFolder[]) => Promise<{
+    ok: boolean;
+    models: SwarmAssetInfo[];
+    loras: SwarmAssetInfo[];
+  }>;
   swarmListAssets: (payload?: { serverUrl?: string; token?: string }) => Promise<{
     ok: boolean;
     serverUrl?: string;
@@ -99,6 +117,7 @@ export interface HiveBrushBridgeAPI {
     outputRoot: string;
     items: { filePath: string; name: string; mtimeMs: number; thumbDataUrl: string }[];
   }>;
+  swarmDeleteOutputImage: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const api: HiveBrushBridgeAPI = {
@@ -124,6 +143,8 @@ const api: HiveBrushBridgeAPI = {
   writeDirectFile: (payload) => ipcRenderer.invoke('file:writeDirect', payload),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (partial) => ipcRenderer.invoke('settings:save', partial),
+  selectFolderDialog: (title) => ipcRenderer.invoke('dialog:selectFolder', title),
+  swarmScanExtraFolders: (folders) => ipcRenderer.invoke('swarm:scanExtraFolders', folders),
   swarmListAssets: (payload) => ipcRenderer.invoke('swarm:listAssets', payload),
   swarmGenerate: (payload) => ipcRenderer.invoke('swarm:generate', payload),
   onSwarmProgress: (cb) => {
@@ -135,6 +156,7 @@ const api: HiveBrushBridgeAPI = {
     return () => ipcRenderer.removeListener('swarm:progress', listener);
   },
   swarmListOutputHistory: (limit) => ipcRenderer.invoke('swarm:listOutputHistory', limit),
+  swarmDeleteOutputImage: (filePath) => ipcRenderer.invoke('swarm:deleteOutputImage', filePath),
 };
 
 contextBridge.exposeInMainWorld('hivebrushAPI', api);

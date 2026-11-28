@@ -28,6 +28,7 @@ interface ToolOptionsBarProps {
   activeDoc: EditorDocument | null;
   cropBox: CropBoxRect | null;
   onChange: (partial: Partial<ToolSettings>) => void;
+  onCropBoxChange?: (box: CropBoxRect | null) => void;
   onApplyCrop: () => void;
   onCancelCrop: () => void;
   onSelectNone: () => void;
@@ -102,6 +103,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   activeDoc,
   cropBox,
   onChange,
+  onCropBoxChange,
   onApplyCrop,
   onCancelCrop,
   onSelectNone,
@@ -548,8 +550,8 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               ['push', 'Push', '→'],
               ['contract', 'Contract (Pinch)', '⤡'],
               ['expand', 'Expand (Bloat)', '⤢'],
-              ['twirl-cw', 'Twirl Clockwise', '↻'],
               ['twirl-ccw', 'Twirl Counter-Clockwise', '↺'],
+              ['twirl-cw', 'Twirl Clockwise', '↻'],
               ['noise', 'Noise', '∷'],
               ['iron-out', 'Iron Out (Smooth)', '▬'],
               ['unwarp', 'Unwarp (Restore)', '⌫'],
@@ -1072,21 +1074,94 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               <option value="9:16">9:16 Portrait</option>
             </select>
           </label>
-          {cropBox && (
-            <span style={{ color: 'var(--text-muted)' }}>
-              Crop: {Math.round(cropBox.w)} × {Math.round(cropBox.h)} px at ({Math.round(cropBox.x)}, {Math.round(cropBox.y)})
-            </span>
+          {cropBox && (() => {
+            const docW = activeDoc?.width ?? 0;
+            const docH = activeDoc?.height ?? 0;
+            const xInvalid = cropBox.x < 0 || cropBox.x >= docW;
+            const yInvalid = cropBox.y < 0 || cropBox.y >= docH;
+            const wInvalid = cropBox.w < 1 || cropBox.x + cropBox.w > docW;
+            const hInvalid = cropBox.h < 1 || cropBox.y + cropBox.h > docH;
+            const cropOutOfBounds = xInvalid || yInvalid || wInvalid || hInvalid;
+            const errStyle = (bad: boolean): React.CSSProperties => ({
+              width: 48,
+              padding: '1px 3px',
+              ...(bad ? { color: '#ff4d4f', borderColor: '#ff4d4f', fontWeight: 700 } : {}),
+            });
+            return (
+              <>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                  <span>W:</span>
+                  <NumericInput
+                    min={1}
+                    max={99999}
+                    fallback={cropBox.w}
+                    value={Math.round(cropBox.w)}
+                    onChange={(v) => onCropBoxChange?.({ ...cropBox, w: v })}
+                    title={`Crop width in pixels (max ${Math.max(1, docW - cropBox.x)}px)`}
+                    style={errStyle(wInvalid)}
+                  />
+                  <span>× H:</span>
+                  <NumericInput
+                    min={1}
+                    max={99999}
+                    fallback={cropBox.h}
+                    value={Math.round(cropBox.h)}
+                    onChange={(v) => onCropBoxChange?.({ ...cropBox, h: v })}
+                    title={`Crop height in pixels (max ${Math.max(1, docH - cropBox.y)}px)`}
+                    style={errStyle(hInvalid)}
+                  />
+                  <span>at X:</span>
+                  <NumericInput
+                    allowNegative
+                    min={-99999}
+                    max={99999}
+                    fallback={cropBox.x}
+                    value={Math.round(cropBox.x)}
+                    onChange={(v) => onCropBoxChange?.({ ...cropBox, x: v })}
+                    title={`Crop left X offset (0 to ${Math.max(0, docW - 1)})`}
+                    style={errStyle(xInvalid)}
+                  />
+                  <span>Y:</span>
+                  <NumericInput
+                    allowNegative
+                    min={-99999}
+                    max={99999}
+                    fallback={cropBox.y}
+                    value={Math.round(cropBox.y)}
+                    onChange={(v) => onCropBoxChange?.({ ...cropBox, y: v })}
+                    title={`Crop top Y offset (0 to ${Math.max(0, docH - 1)})`}
+                    style={errStyle(yInvalid)}
+                  />
+                </span>
+                <button
+                  type="button"
+                  className="psp-btn psp-btn-primary"
+                  style={{ padding: '1px 8px', opacity: cropOutOfBounds ? 0.5 : 1 }}
+                  disabled={cropOutOfBounds}
+                  title={
+                    cropOutOfBounds
+                      ? 'Crop dimensions exceed the image boundaries — adjust red values to enable Apply Crop'
+                      : 'Trim the document canvas and all layers to the crop box (undoable with Ctrl+Z)'
+                  }
+                  onClick={onApplyCrop}
+                >
+                  ✓ Apply Crop
+                </button>
+              </>
+            );
+          })()}
+          {!cropBox && (
+            <button
+              type="button"
+              className="psp-btn psp-btn-primary"
+              style={{ padding: '1px 8px' }}
+              disabled
+              title="Draw a crop box on the canvas first"
+              onClick={onApplyCrop}
+            >
+              ✓ Apply Crop
+            </button>
           )}
-          <button
-            type="button"
-            className="psp-btn psp-btn-primary"
-            style={{ padding: '1px 8px' }}
-            disabled={!cropBox}
-            title="Trim the document canvas and all layers to the drawn crop box (undoable with Ctrl+Z)"
-            onClick={onApplyCrop}
-          >
-            ✓ Apply Crop
-          </button>
           <button
             type="button"
             className="psp-btn"
@@ -1203,34 +1278,29 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               style={{ width: 44 }}
             />
           </label>
-          <div className="psp-toolbar-sep" />
           <label
             style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-            title="Inpainting Creativity (Effect Strength): lower values (0.20–0.45) subtly refine existing pixels; higher values (0.75–1.00) replace the masked region completely"
+            title="Inpaint Mask overlay opacity (10%–100%, or Ctrl + Mouse Wheel over canvas)"
           >
-            <span style={{ fontWeight: 700 }}>Creativity:</span>
+            <span>Opacity:</span>
             <input
               type="range"
               className="psp-slider"
-              min={0.05}
-              max={1}
-              step={0.05}
-              value={swarmCreativity}
-              onChange={(e) => onSwarmCreativityChange(Number(e.target.value))}
-              style={{ width: 80 }}
+              min={10}
+              max={100}
+              value={settings.aiMaskOpacity}
+              onChange={(e) => onChange({ aiMaskOpacity: Number(e.target.value) })}
+              style={{ width: 60 }}
             />
             <NumericInput
-              min={0.05}
-              max={1}
-              step={0.05}
-              allowDecimal
-              fallback={0.75}
-              value={swarmCreativity}
-              onChange={onSwarmCreativityChange}
-              title="Exact Inpaint Creativity / Effect Strength (0.05 to 1.00)"
-              style={{ width: 46, padding: '1px 3px' }}
+              min={10}
+              max={100}
+              fallback={75}
+              value={settings.aiMaskOpacity}
+              onChange={(v) => onChange({ aiMaskOpacity: v })}
+              style={{ width: 40 }}
             />
-            <span style={{ color: 'var(--text-muted)' }}>({Math.round(swarmCreativity * 100)}%)</span>
+            <span>%</span>
           </label>
           <div className="psp-toolbar-sep" />
           <button
@@ -1238,7 +1308,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
             className="psp-btn"
             style={{ padding: '1px 7px' }}
             disabled={!activeDoc?.selection}
-            title="Copy the active marching-ants selection into the White Inpaint Mask"
+            title="Copy the active marching-ants selection into the Inpaint Mask"
             onClick={onSelectionToAiMask}
           >
             From Selection
@@ -1252,16 +1322,6 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
             onClick={onClearAiMask}
           >
             Clear Mask
-          </button>
-          <button
-            type="button"
-            className="psp-btn"
-            style={{ padding: '1px 9px', background: '#7a28cb', color: '#ffffff', fontWeight: 700 }}
-            disabled={!activeDoc}
-            title="Open or focus the SwarmUI panel (F10)"
-            onClick={onOpenAiStudio}
-          >
-            Open SwarmUI
           </button>
         </>
       )}

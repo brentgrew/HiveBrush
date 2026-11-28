@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AI_PROVIDERS,
+  AiProviderConfig,
+  AiProviderId,
   BarVisibility,
   EditorDocument,
   PaletteModuleId,
@@ -90,9 +93,10 @@ export interface MenuActionHandlers {
   onSelectionToAiMask: () => void;
   onAiMaskToSelection: () => void;
   onClearAiMask: () => void;
-  // SwarmUI Inpainting & Generation
+  // AI Settings & Generation
   onOpenSwarmStudioMode: (mode: 'generate' | 'inpaint') => void;
   onOpenSwarmSettings: () => void;
+  onOpenAiProviderSettings: (providerId: AiProviderId) => void;
   // Window & Help
   onSelectDoc: (id: string) => void;
   onOpenShortcuts: () => void;
@@ -103,6 +107,7 @@ interface MenuBarProps {
   activeDoc: EditorDocument | null;
   documents: EditorDocument[];
   theme: ThemeId;
+  aiProviderConfig: AiProviderConfig;
   showRulers: boolean;
   showGrid: boolean;
   objectOverlayEnabled: boolean;
@@ -134,6 +139,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   activeDoc,
   documents,
   theme,
+  aiProviderConfig,
   showRulers,
   showGrid,
   objectOverlayEnabled,
@@ -227,8 +233,26 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         { type: 'sep' },
         { label: 'AI Generation (F10)', shortcut: 'F10', checked: paletteLayouts.aiStudio.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('aiStudio') },
         { label: 'Prompter (Prompt Vault)', checked: paletteLayouts.prompterVault.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('prompterVault') },
-        { label: 'Generation Settings', checked: paletteLayouts.swarmSettings.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('swarmSettings') },
-        { label: 'Models & LoRAs', checked: paletteLayouts.swarmModels.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('swarmModels') },
+        {
+          label: 'Generation Settings',
+          checked: aiProviderConfig.hasGenerationSettings && paletteLayouts.swarmSettings.visible,
+          disabled: !aiProviderConfig.hasGenerationSettings,
+          tooltip: aiProviderConfig.hasGenerationSettings
+            ? 'Toggle Generation Settings window'
+            : `Not available for ${aiProviderConfig.shortLabel} — switch to SwarmUI or ComfyUI to use`,
+          keepOpen: true,
+          onClick: () => handlers.onTogglePaletteModule('swarmSettings'),
+        },
+        {
+          label: 'Models & LoRAs',
+          checked: aiProviderConfig.hasModelsLoras && paletteLayouts.swarmModels.visible,
+          disabled: !aiProviderConfig.hasModelsLoras,
+          tooltip: aiProviderConfig.hasModelsLoras
+            ? 'Toggle Models & LoRAs window'
+            : `Not available for ${aiProviderConfig.shortLabel} — switch to SwarmUI or ComfyUI to use`,
+          keepOpen: true,
+          onClick: () => handlers.onTogglePaletteModule('swarmModels'),
+        },
         { label: 'Batch (Current Session)', checked: paletteLayouts.swarmBatch.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('swarmBatch') },
         { label: 'Generation History', checked: paletteLayouts.swarmHistory.visible, keepOpen: true, onClick: () => handlers.onTogglePaletteModule('swarmHistory') },
         { type: 'sep' },
@@ -461,25 +485,29 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     },
     {
       id: 'swarmui',
-      label: 'SwarmUI',
+      label: 'AI Settings',
       items: [
+        ...AI_PROVIDERS.map((p) => ({
+          label: `${p.label} Settings...`,
+          checked: aiProviderConfig.id === p.id,
+          onClick: () => handlers.onOpenAiProviderSettings(p.id),
+        })),
+        { type: 'sep' as const },
         {
-          label: 'SwarmUI Generate New Image (512–2048px)...',
-          tooltip: 'Generate a brand-new image from scratch using SwarmUI checkpoints and LoRAs (512×512 to 2048×2048, default 1024×1024)',
+          label: 'AI Generate New Image (512–2048px)...',
+          tooltip: 'Open AI Generation panel in Generation mode',
           onClick: () => handlers.onOpenSwarmStudioMode('generate'),
         },
         {
-          label: 'SwarmUI Masked Inpaint (Models & LoRAs)...',
-          tooltip: 'Paint a white mask over your image and regenerate only that masked region with SwarmUI',
+          label: 'AI Masked Inpaint...',
+          tooltip: 'Paint a mask over your image and regenerate only that masked region',
           shortcut: 'Ctrl+Shift+G',
           disabled: !hasDoc,
           onClick: () => handlers.onOpenSwarmStudioMode('inpaint'),
         },
-        { type: 'sep' },
+        { type: 'sep' as const },
         { label: 'Convert Selection to White Inpaint Mask', disabled: !hasSel, onClick: handlers.onSelectionToAiMask },
         { label: 'Clear Inpaint Mask', disabled: !activeDoc?.aiMask, onClick: handlers.onClearAiMask },
-        { type: 'sep' },
-        { label: 'SwarmUI Server & Models Settings...', onClick: handlers.onOpenSwarmSettings },
       ],
     },
     {

@@ -11,6 +11,8 @@ import {
   Wand2,
 } from 'lucide-react';
 import {
+  AI_PROVIDERS,
+  AiProviderId,
   SWARM_GENERATE_SIZES,
   SWARM_SAMPLERS,
   SWARM_SCHEDULERS,
@@ -30,6 +32,12 @@ const MODE_TOOLTIPS: Record<SwarmMode, string> = {
 // =========================================================================
 export const SwarmPrompterPalette: React.FC = () => {
   const {
+    aiProvider,
+    aiProviderConfig,
+    onAiProviderChange,
+    aiCloudModel,
+    setAiCloudModel,
+    onOpenAiSettings,
     doc,
     activeTool,
     swarmMode,
@@ -55,6 +63,7 @@ export const SwarmPrompterPalette: React.FC = () => {
     handleRunSwarm,
     handleOpenPendingAsNewDoc,
     handleCommitPendingToCanvas,
+    handleDiscardPendingSwarm,
   } = useSwarmStudio();
 
   const isGenerate = swarmMode === 'generate';
@@ -70,6 +79,52 @@ export const SwarmPrompterPalette: React.FC = () => {
 
   return (
     <div className="psp-palette-body" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {/* AI Provider / Type Switcher */}
+      <div className="psp-sunken" style={{ padding: '4px 5px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <span style={{ fontSize: 10, fontWeight: 700, flexShrink: 0 }}>AI Type:</span>
+          <select
+            className="psp-select"
+            value={aiProvider}
+            onChange={(e) => onAiProviderChange(e.target.value as AiProviderId)}
+            style={{ flex: 1, fontSize: 10, minWidth: 0 }}
+            title="Switch active AI image generation provider and theme"
+          >
+            {AI_PROVIDERS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        {!aiProviderConfig.isLocal && aiProviderConfig.models.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ fontSize: 9.5, color: 'var(--text-muted)', flexShrink: 0 }}>Model:</span>
+            <select
+              className="psp-select"
+              value={aiCloudModel}
+              onChange={(e) => setAiCloudModel(e.target.value)}
+              style={{ flex: 1, fontSize: 9.5, minWidth: 0 }}
+            >
+              {aiProviderConfig.models.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="psp-btn"
+              style={{ padding: '1px 5px', fontSize: 9.5, flexShrink: 0 }}
+              onClick={onOpenAiSettings}
+              title={`Configure ${aiProviderConfig.shortLabel} API key & settings`}
+            >
+              Key
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Mode Tabs: Inpaint & Generation */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 3 }}>
         {(
@@ -152,7 +207,7 @@ export const SwarmPrompterPalette: React.FC = () => {
         }
         style={{
           padding: '5px 8px',
-          background: '#7a28cb',
+          background: `linear-gradient(90deg, ${aiProviderConfig.gradStart}, ${aiProviderConfig.gradMid}, ${aiProviderConfig.gradEnd})`,
           color: '#ffffff',
           fontWeight: 700,
         }}
@@ -161,7 +216,7 @@ export const SwarmPrompterPalette: React.FC = () => {
         <span>{isRunning ? 'Generating...' : 'Generate'}</span>
       </button>
 
-      {/* Monotonic Pulsating Rainbow Progress Bar */}
+      {/* Monotonic AI-Themed Progress Bar */}
       <div
         className="psp-sunken"
         style={{
@@ -170,13 +225,13 @@ export const SwarmPrompterPalette: React.FC = () => {
           flexDirection: 'column',
           gap: 3,
         }}
-        title="Live SwarmUI generation progress indicator"
+        title={`Live ${aiProviderConfig.shortLabel} generation progress indicator`}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 9.5 }}>
           <span style={{ color: isRunning ? 'var(--text-main)' : 'var(--text-muted)', fontWeight: isRunning ? 700 : 400 }}>
             {isRunning ? 'Generating...' : 'Idle — Ready'}
           </span>
-          <span style={{ fontWeight: 700, color: isRunning ? '#9d5df0' : 'var(--text-muted)' }}>
+          <span style={{ fontWeight: 700, color: isRunning ? aiProviderConfig.gradEnd : 'var(--text-muted)' }}>
             {isRunning ? `${genProgress?.percent ?? 0}%` : '0%'}
           </span>
         </div>
@@ -195,6 +250,7 @@ export const SwarmPrompterPalette: React.FC = () => {
             style={{
               height: '100%',
               width: `${isRunning ? Math.max(3, genProgress?.percent ?? 0) : 0}%`,
+              background: `linear-gradient(90deg, ${aiProviderConfig.gradStart}, ${aiProviderConfig.gradMid}, ${aiProviderConfig.gradEnd})`,
               transition: 'width 180ms ease-out',
             }}
           />
@@ -394,7 +450,8 @@ export const SwarmPrompterPalette: React.FC = () => {
                   type="button"
                   className="psp-btn"
                   style={{ fontSize: 10 }}
-                  onClick={() => setPendingSwarm(null)}
+                  title="Discard preview and delete image from disk"
+                  onClick={() => void handleDiscardPendingSwarm()}
                 >
                   Discard
                 </button>
@@ -421,7 +478,8 @@ export const SwarmPrompterPalette: React.FC = () => {
               <button
                 type="button"
                 className="psp-btn"
-                onClick={() => setPendingSwarm(null)}
+                title="Discard preview and delete image from disk"
+                onClick={() => void handleDiscardPendingSwarm()}
               >
                 Discard
               </button>
@@ -1067,6 +1125,7 @@ export const SwarmHistoryPalette: React.FC = () => {
     historyLoading,
     refreshOutputHistory,
     openHistoryEntryInWorkspace,
+    deleteHistoryEntryFromDisk,
   } = useSwarmStudio();
 
   return (
@@ -1117,6 +1176,7 @@ export const SwarmHistoryPalette: React.FC = () => {
                 display: 'flex',
                 flexDirection: 'column',
                 alignItems: 'center',
+                position: 'relative',
               }}
             >
               <img
@@ -1131,6 +1191,30 @@ export const SwarmHistoryPalette: React.FC = () => {
                   border: '1px solid var(--bevel-shadow)',
                 }}
               />
+              <button
+                type="button"
+                className="psp-win-btn"
+                title="Delete image from disk"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void deleteHistoryEntryFromDisk(entry);
+                }}
+                style={{
+                  position: 'absolute',
+                  right: 3,
+                  bottom: 3,
+                  width: 16,
+                  height: 16,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: 'rgba(18, 12, 28, 0.82)',
+                  color: '#ffffff',
+                  border: '1px solid rgba(255,255,255,0.35)',
+                }}
+              >
+                <Trash2 size={10} />
+              </button>
             </div>
           ))}
         </div>
